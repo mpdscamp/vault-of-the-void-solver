@@ -4,7 +4,7 @@ Read-only, non-intrusive battle solver, gothic-void overlay, and safe Win32 `Sen
 
 - **Zero game files modified, zero DLL injection**: reads live GameMaker YYC memory via `ReadProcessMemory` (`PROCESS_VM_READ`), including the exact ordered draw pile (`deck`) and live `WELL512a` PRNG state (`array_shuffle_ext`).
 - **Full GameData coverage**: dynamically compiles all 10 `GameData/*.json` tables — all **5 classes**, **596 cards**, **506 relics/items**, **163 buffs**, **51 spells**, **14 potions**, **28 void stones**, **46 zeals**, **115 enemies** (`70/70` enemy passives), **290 enemy abilities**, and **50 challenge coins** + in-battle Impossible+ Instability modifiers (`011`, `012`, `019`, `022`).
-- **Pre-Fight Deck, Backpack & Void Stone Optimizer**: automatically reads the upcoming encounter on Pre-Fight (`rm_prefight`) and stays live-linked while you swap cards in Deck Manager (`rm_deckmanager`), running CRN 2-turn `SimFight` Monte-Carlo evaluation + enemy passive danger analysis to recommend exact Backpack ↔ Deck swaps and Void Stone sockets.
+- **Pre-Fight Deck, Backpack & Void Stone Optimizer (`F11` Auto-Apply)**: automatically reads the upcoming encounter on Pre-Fight (`rm_prefight`) and stays live-linked while you swap cards in Deck Manager (`rm_deckmanager`), running CRN 2-turn `SimFight` Monte-Carlo evaluation + enemy passive danger analysis to recommend exact Backpack ↔ Deck swaps and Void Stone sockets. Press **`F11`** anytime on Pre-Fight or Deck Manager to automatically open Deck Manager (if needed), scroll, drag the swaps, and socket the loose Void Stones via `SendInput`.
 - **In-game Autoplayer, Speed Slider (`0.25x`–`5.00x`) & Live HUD Toggle (`F10`)**: click **AUTO ON/OFF** or drag the Speed Slider right inside the top-right HUD without stealing focus from Vault of the Void, or press `F10` anytime to show/hide the overlay. Your chosen speed persists automatically in `solver_settings.json`.
 
 ---
@@ -65,7 +65,8 @@ The solver starts automatically with Vault of the Void (`--exit-with-game --hide
 | `F8` | Toggle Battle Autoplayer ON/OFF |
 | `F6` / `F7` | Decrease / Increase Autoplayer speed (auto-saved) |
 | `F10` | **Show / Hide HUD Overlay live** (auto-hides on Alt-Tab too; solver & hotkeys keep working) |
-| `Esc` or `F9` | **Emergency Stop** — immediately aborts mid-drag and releases mouse buttons |
+| `F11` | **Auto-Apply Pre-Fight Suggestions** — opens Deck Manager (if on Pre-Fight) and drags recommended Backpack ↔ Deck swaps & Void Stone sockets (press `F11` again or `Esc` to cancel) |
+| `Esc` or `F9` | **Emergency Stop** — immediately aborts mid-drag (battle or pre-fight) and releases mouse buttons |
 
 Built-in safety guards:
 - Pauses automatically if the game loses focus (Alt-Tab), while you hold LMB, or while you drag the Speed Slider.

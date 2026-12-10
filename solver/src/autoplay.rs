@@ -13,9 +13,11 @@
 
 use crate::engine::{card_choice_score, FightPlan, PlannedStep, StepKind};
 use crate::gamedata::GameDb;
-use crate::mem::{LiveBattleState, VotvReader};
+use crate::mem::{LiveBattleState, LiveCardTile, VotvReader};
 use crate::overlay::Rect;
+use crate::prefight::PrefightPlan;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -81,6 +83,7 @@ const VK_F7: i32 = 0x76;
 const VK_F8: i32 = 0x77;
 const VK_F9: i32 = 0x78;
 const VK_F10: i32 = 0x79;
+const VK_F11: i32 = 0x7A;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -115,6 +118,39 @@ extern "system" {
     fn GetAsyncKeyState(vKey: i32) -> i16;
 }
 
+/// One concrete step queued by `F11` (Apply Pre-Fight Suggestions) in `rm_deckmanager`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefightApplyOp {
+    DeckToBackpack {
+        code: String,
+        name: String,
+        expected_deck_count: usize,
+    },
+    BackpackToDeck {
+        code: String,
+        name: String,
+        expected_deck_count: usize,
+    },
+    SocketStone {
+        stone_id: String,
+        stone_name: String,
+        target_code: String,
+        target_name: String,
+        expected_stone_count: usize,
+    },
+}
+
+/// Pure mouse decision for `F11` Pre-Fight auto-apply (unit-testable without Win32 SendInput).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrefightMouseAction {
+    AlreadyDone,
+    Skip(String),
+    Wait,
+    Click { gx: f32, gy: f32, label: String },
+    Scroll { gx: f32, gy: f32, delta: i32, label: String },
+    Drag { x0: f32, y0: f32, x1: f32, y1: f32, label: String },
+}
+
 /// Persistent autoplayer settings & live HUD telemetry.
 #[derive(Debug, Clone)]
 pub struct AutoplayState {
@@ -125,11 +161,17 @@ pub struct AutoplayState {
     pub last_action_at: Instant,
     pub last_acted_fp: u64,
     pub same_fp_retries: u8,
+    // `F11` Pre-Fight Auto-Apply queue & retry tracking
+    pub prefight_apply_pressed: bool,
+    pub prefight_queue: VecDeque<PrefightApplyOp>,
+    pub prefight_op_retries: u8,
+    pub prefight_scrolls: u8,
     // Edge-trigger latch for global hotkeys
     prev_f6: bool,
     prev_f7: bool,
     prev_f8: bool,
     prev_f10: bool,
+    prev_f11: bool,
     prev_stop: bool,
 }
 
@@ -148,12 +190,92 @@ impl AutoplayState {
             last_action_at: Instant::now() - Duration::from_secs(5),
             last_acted_fp: 0,
             same_fp_retries: 0,
+            prefight_apply_pressed: false,
+            prefight_queue: VecDeque::new(),
+            prefight_op_retries: 0,
+            prefight_scrolls: 0,
             prev_f6: false,
             prev_f7: false,
             prev_f8: false,
             prev_f10: false,
+            prev_f11: false,
             prev_stop: false,
         }
+    }
+
+    pub fn is_applying_prefight(&self) -> bool {
+        !self.prefight_queue.is_empty()
+    }
+
+    pub fn cancel_prefight_apply(&mut self, reason: Option<&str>) {
+        if !self.prefight_queue.is_empty() {
+            self.prefight_queue.clear();
+            self.prefight_op_retries = 0;
+            self.prefight_scrolls = 0;
+            if let Some(r) = reason {
+                self.status_text = r.to_string();
+            }
+        }
+    }
+
+    /// Snapshot all recommended Backpack ↔ Deck swaps and Void Stone sockets into a locked
+    /// step-by-step execution queue (verified against live RAM after every action).
+    pub fn enqueue_prefight_plan(&mut self, st: &LiveBattleState, pf: &PrefightPlan) -> usize {
+        self.prefight_queue.clear();
+        self.prefight_op_retries = 0;
+        self.prefight_scrolls = 0;
+
+        let mut deck_counts: HashMap<String, usize> = HashMap::new();
+        for c in &st.deck {
+            *deck_counts.entry(c.clone()).or_insert(0) += 1;
+        }
+        let mut stone_counts: HashMap<String, usize> = HashMap::new();
+        for s in &st.loose_void_stones {
+            *stone_counts.entry(s.clone()).or_insert(0) += 1;
+        }
+
+        for sw in &pf.swaps {
+            if let Some(ref out_code) = sw.out_code {
+                let cur = deck_counts.get(out_code).copied().unwrap_or(0);
+                if cur > 0 {
+                    let next = cur - 1;
+                    deck_counts.insert(out_code.clone(), next);
+                    self.prefight_queue.push_back(PrefightApplyOp::DeckToBackpack {
+                        code: out_code.clone(),
+                        name: sw.out_name.clone(),
+                        expected_deck_count: next,
+                    });
+                }
+            }
+            let next_in = deck_counts.get(&sw.in_code).copied().unwrap_or(0) + 1;
+            deck_counts.insert(sw.in_code.clone(), next_in);
+            self.prefight_queue.push_back(PrefightApplyOp::BackpackToDeck {
+                code: sw.in_code.clone(),
+                name: sw.in_name.clone(),
+                expected_deck_count: next_in,
+            });
+        }
+
+        for sr in &pf.stone_recs {
+            let cur = stone_counts.get(&sr.stone_id).copied().unwrap_or(0);
+            if cur > 0 {
+                let next = cur - 1;
+                stone_counts.insert(sr.stone_id.clone(), next);
+                self.prefight_queue.push_back(PrefightApplyOp::SocketStone {
+                    stone_id: sr.stone_id.clone(),
+                    stone_name: sr.stone_name.clone(),
+                    target_code: sr.target_code.clone(),
+                    target_name: sr.target_name.clone(),
+                    expected_stone_count: next,
+                });
+            }
+        }
+
+        let n = self.prefight_queue.len();
+        if n > 0 {
+            self.status_text = format!("APPLYING PRE-FIGHT (0/{n})");
+        }
+        n
     }
 
     pub fn set_enabled(&mut self, on: bool, reason: Option<&str>) {
@@ -174,18 +296,21 @@ impl AutoplayState {
         }
     }
 
-    /// Poll global keyboard hotkeys (`F8` toggle, `F6`/`F7` speed -/+, `F10` HUD show/hide, `Esc`/`F9` emergency stop).
-    /// Returns `true` if `enabled`, `hud_visible`, or `speed` changed (so overlay should update).
+    /// Poll global keyboard hotkeys (`F8` toggle, `F6`/`F7` speed -/+, `F10` HUD show/hide,
+    /// `F11` apply Pre-Fight suggestions, `Esc`/`F9` emergency stop).
+    /// Returns `true` if any state changed (so overlay/main loop should react immediately).
     pub fn poll_hotkeys(&mut self) -> bool {
         let down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
         let f6 = down(VK_F6);
         let f7 = down(VK_F7);
         let f8 = down(VK_F8);
         let f10 = down(VK_F10);
+        let f11 = down(VK_F11);
         let stop = down(VK_ESCAPE) || down(VK_F9);
         let mut changed = false;
 
-        if stop && !self.prev_stop && self.enabled {
+        if stop && !self.prev_stop && (self.enabled || self.is_applying_prefight()) {
+            self.cancel_prefight_apply(None);
             self.set_enabled(false, Some("STOPPED (Esc/F9)"));
             release_all_mouse_buttons();
             changed = true;
@@ -211,11 +336,16 @@ impl AutoplayState {
             self.hud_visible = !self.hud_visible;
             changed = true;
         }
+        if f11 && !self.prev_f11 {
+            self.prefight_apply_pressed = true;
+            changed = true;
+        }
 
         self.prev_f6 = f6;
         self.prev_f7 = f7;
         self.prev_f8 = f8;
         self.prev_f10 = f10;
+        self.prev_f11 = f11;
         self.prev_stop = stop;
         changed
     }
@@ -798,6 +928,273 @@ fn perform_step(
     }
 }
 
+fn count_code(list: &[String], code: &str) -> usize {
+    list.iter().filter(|c| c.as_str() == code).count()
+}
+
+fn pick_best_tile<'a>(
+    tiles: &'a [LiveCardTile],
+    code: &str,
+    top: f32,
+    bot: f32,
+    pad: f32,
+) -> Option<&'a LiveCardTile> {
+    let mid = (top + bot) * 0.5;
+    let in_view = |t: &LiveCardTile| t.is_interactable && t.y >= top + pad && t.y <= bot - pad;
+    tiles
+        .iter()
+        .filter(|t| t.code == code && in_view(t))
+        .min_by(|a, b| (a.y - mid).abs().total_cmp(&(b.y - mid).abs()))
+        .or_else(|| {
+            tiles
+                .iter()
+                .filter(|t| t.code == code)
+                .min_by(|a, b| (a.y - mid).abs().total_cmp(&(b.y - mid).abs()))
+        })
+}
+
+/// Pure decision function for applying one queued `F11` Pre-Fight Deck/Backpack/VoidStone step.
+pub fn decide_prefight_apply_step(
+    st: &LiveBattleState,
+    op: &PrefightApplyOp,
+) -> PrefightMouseAction {
+    // 1. Check if already satisfied in live `PLAYERRUN` RAM!
+    match op {
+        PrefightApplyOp::DeckToBackpack { code, expected_deck_count, .. } => {
+            if count_code(&st.deck, code) <= *expected_deck_count {
+                return PrefightMouseAction::AlreadyDone;
+            }
+        }
+        PrefightApplyOp::BackpackToDeck { code, expected_deck_count, .. } => {
+            if count_code(&st.deck, code) >= *expected_deck_count {
+                return PrefightMouseAction::AlreadyDone;
+            }
+        }
+        PrefightApplyOp::SocketStone { stone_id, expected_stone_count, .. } => {
+            if count_code(&st.loose_void_stones, stone_id) <= *expected_stone_count {
+                return PrefightMouseAction::AlreadyDone;
+            }
+        }
+    }
+
+    if st.ui_disabled {
+        return PrefightMouseAction::Wait;
+    }
+
+    // 2. If pressed on `rm_prefight`, automatically click the live `obj_ui_deck` button to open Deck Manager!
+    if st.room_name == "rm_prefight" || st.room_name == "rm_thevault_preview" {
+        if let Some([bx, by]) = st.deck_button_xy {
+            return PrefightMouseAction::Click {
+                gx: bx,
+                gy: by,
+                label: "Open Deck Manager".into(),
+            };
+        }
+        return PrefightMouseAction::Wait;
+    }
+
+    if st.room_name != "rm_deckmanager" {
+        return PrefightMouseAction::Skip("Left Deck Manager".into());
+    }
+
+    // 3. Exact Deck (`0..x1`) & Backpack (`x1..x2`) zone geometry from `obj_deckmanager_ini`
+    let w = st.screen_w.max(1280.0);
+    let h = st.screen_h.max(720.0);
+    let x1 = if st.dm_x1 > 40.0 { st.dm_x1 } else { w * 0.27 };
+    let x2 = if st.dm_x2 > x1 + 80.0 { st.dm_x2 } else { w * 0.84 };
+    let top = if st.dm_top > 1.0 { st.dm_top } else { h * 0.16 };
+    let bot = if st.dm_bottom > top + 100.0 { st.dm_bottom } else { h * 0.88 };
+    let mid_y = (top + bot) * 0.5;
+    let deck_drop_x = (x1 * 0.5).clamp(40.0, w - 40.0);
+    let bp_drop_x = ((x1 + x2) * 0.5).clamp(40.0, w - 40.0);
+
+    match op {
+        PrefightApplyOp::DeckToBackpack { code, name, .. } => {
+            let Some(tile) = pick_best_tile(&st.dm_deck_tiles, code, top, bot, 24.0) else {
+                return PrefightMouseAction::Skip(format!("{name} not found in Deck"));
+            };
+            if !tile.is_interactable || tile.y < top + 24.0 || tile.y > bot - 24.0 {
+                let delta = if tile.y < top + 24.0 { 120 } else { -120 };
+                return PrefightMouseAction::Scroll {
+                    gx: deck_drop_x,
+                    gy: mid_y,
+                    delta,
+                    label: format!("Scroll Deck -> {name}"),
+                };
+            }
+            PrefightMouseAction::Drag {
+                x0: tile.x,
+                y0: tile.y,
+                x1: bp_drop_x,
+                y1: mid_y,
+                label: format!("Out: {name}"),
+            }
+        }
+        PrefightApplyOp::BackpackToDeck { code, name, .. } => {
+            let Some(card) = pick_best_tile(&st.dm_bp_cards, code, top, bot, 52.0) else {
+                return PrefightMouseAction::Skip(format!("{name} hidden/filtered in Backpack"));
+            };
+            if !card.is_interactable || card.y < top + 52.0 || card.y > bot - 52.0 {
+                let delta = if card.y < top + 52.0 { 120 } else { -120 };
+                return PrefightMouseAction::Scroll {
+                    gx: bp_drop_x,
+                    gy: mid_y,
+                    delta,
+                    label: format!("Scroll BP -> {name}"),
+                };
+            }
+            PrefightMouseAction::Drag {
+                x0: card.x,
+                y0: card.y,
+                x1: deck_drop_x,
+                y1: mid_y,
+                label: format!("In: {name}"),
+            }
+        }
+        PrefightApplyOp::SocketStone {
+            stone_id,
+            stone_name,
+            target_code,
+            target_name,
+            ..
+        } => {
+            let Some(stone) = st.dm_void_stones.iter().find(|s| s.stone_id == *stone_id && s.count > 0) else {
+                return PrefightMouseAction::Skip(format!("{stone_name} not visible"));
+            };
+            let Some(tile) = pick_best_tile(&st.dm_deck_tiles, target_code, top, bot, 24.0) else {
+                return PrefightMouseAction::Skip(format!("{target_name} not in Deck"));
+            };
+            if !tile.is_interactable || tile.y < top + 24.0 || tile.y > bot - 24.0 {
+                let delta = if tile.y < top + 24.0 { 120 } else { -120 };
+                return PrefightMouseAction::Scroll {
+                    gx: deck_drop_x,
+                    gy: mid_y,
+                    delta,
+                    label: format!("Scroll Deck -> {target_name}"),
+                };
+            }
+            PrefightMouseAction::Drag {
+                x0: stone.x,
+                y0: stone.y,
+                x1: tile.x,
+                y1: tile.y,
+                label: format!("Socket {stone_name} -> {target_name}"),
+            }
+        }
+    }
+}
+
+/// Execute the next queued `F11` Pre-Fight Deck Manager action (or advance/finish the queue).
+/// Returns `true` if a mouse action fired or queue state changed (caller should force RAM poll).
+pub fn execute_next_prefight_step(
+    st: &LiveBattleState,
+    rect: Rect,
+    ap: &mut AutoplayState,
+) -> bool {
+    if ap.prefight_queue.is_empty() {
+        return false;
+    }
+    if unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 } {
+        return false;
+    }
+
+    // Pop any completed or un-applicable ops immediately
+    let mut popped_any = false;
+    while let Some(front) = ap.prefight_queue.front().cloned() {
+        match decide_prefight_apply_step(st, &front) {
+            PrefightMouseAction::AlreadyDone => {
+                ap.prefight_queue.pop_front();
+                ap.prefight_op_retries = 0;
+                ap.prefight_scrolls = 0;
+                popped_any = true;
+            }
+            PrefightMouseAction::Skip(msg) => {
+                eprintln!("[votv_solver] Pre-Fight apply skipped step: {msg}");
+                ap.prefight_queue.pop_front();
+                ap.prefight_op_retries = 0;
+                ap.prefight_scrolls = 0;
+                popped_any = true;
+            }
+            _ => break,
+        }
+    }
+
+    if ap.prefight_queue.is_empty() {
+        ap.status_text = "PRE-FIGHT APPLIED ✓".to_string();
+        return true;
+    }
+
+    // Pace mouse actions using the Speed Slider (scrolls run slightly brisker)
+    let min_gap = (step_delay_ms(ap.speed) * 3 / 4).max(70);
+    if ap.last_action_at.elapsed() < Duration::from_millis(min_gap) {
+        return popped_any;
+    }
+
+    let Some(front) = ap.prefight_queue.front().cloned() else {
+        return popped_any;
+    };
+    let act = decide_prefight_apply_step(st, &front);
+    let rem = ap.prefight_queue.len();
+    let sw = st.screen_w.max(1280.0);
+    let sh = st.screen_h.max(720.0);
+
+    match act {
+        PrefightMouseAction::AlreadyDone | PrefightMouseAction::Skip(_) => popped_any,
+        PrefightMouseAction::Wait => popped_any,
+        PrefightMouseAction::Click { gx, gy, label } => {
+            ap.prefight_op_retries = ap.prefight_op_retries.saturating_add(1);
+            if ap.prefight_op_retries > 5 {
+                ap.cancel_prefight_apply(Some("PRE-FIGHT: Open Deck Mgr manually"));
+                return true;
+            }
+            let (sx, sy) = gui_to_screen(gx, gy, sw, sh, rect);
+            ap.status_text = format!("F11: {label} ({rem} left)");
+            let ok = click_at(sx, sy, click_hold_ms(ap.speed));
+            ap.last_action_at = Instant::now();
+            if !ok {
+                ap.cancel_prefight_apply(Some("STOPPED (Esc/F9)"));
+            }
+            true
+        }
+        PrefightMouseAction::Scroll { gx, gy, delta, label } => {
+            ap.prefight_scrolls = ap.prefight_scrolls.saturating_add(1);
+            if ap.prefight_scrolls > 14 {
+                ap.prefight_queue.pop_front();
+                ap.prefight_scrolls = 0;
+                ap.prefight_op_retries = 0;
+                return true;
+            }
+            let (sx, sy) = gui_to_screen(gx, gy, sw, sh, rect);
+            ap.status_text = format!("F11: {label}");
+            let ok = scroll_wheel_at(sx, sy, delta);
+            ap.last_action_at = Instant::now();
+            if !ok {
+                ap.cancel_prefight_apply(Some("STOPPED (Esc/F9)"));
+            }
+            true
+        }
+        PrefightMouseAction::Drag { x0, y0, x1, y1, label } => {
+            ap.prefight_op_retries = ap.prefight_op_retries.saturating_add(1);
+            if ap.prefight_op_retries > 4 {
+                eprintln!("[votv_solver] Pre-Fight drag did not apply after retries ({label}); skipping.");
+                ap.prefight_queue.pop_front();
+                ap.prefight_op_retries = 0;
+                ap.prefight_scrolls = 0;
+                return true;
+            }
+            let (sx0, sy0) = gui_to_screen(x0, y0, sw, sh, rect);
+            let (sx1, sy1) = gui_to_screen(x1, y1, sw, sh, rect);
+            ap.status_text = format!("F11: {label} ({rem} left)");
+            let ok = drag_smooth(sx0, sy0, sx1, sy1, ap.speed);
+            ap.last_action_at = Instant::now();
+            if !ok {
+                ap.cancel_prefight_apply(Some("STOPPED (Esc/F9)"));
+            }
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +1344,115 @@ mod tests {
         save_speed_to(&tmp, 99.0);
         assert_eq!(load_saved_speed_from(&tmp), Some(MAX_SPEED));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn f11_prefight_apply_opens_deckmgr_scrolls_drags_swaps_and_sockets_stones() {
+        use crate::mem::LiveVoidStoneUi;
+        use crate::prefight::{DeckSwapRec, StoneSocketRec};
+
+        let mut st = LiveBattleState {
+            in_prefight: true,
+            room_name: "rm_prefight".into(),
+            screen_w: 1920.0,
+            screen_h: 1080.0,
+            deck: vec!["004[0]".into(), "004[0]".into(), "002[0]".into()],
+            backpack: vec!["001[1]".into()],
+            loose_void_stones: vec!["12".into()],
+            deck_button_xy: Some([1780.0, 960.0]),
+            dm_x1: 500.0,
+            dm_x2: 1620.0,
+            dm_top: 170.0,
+            dm_bottom: 940.0,
+            ..Default::default()
+        };
+        let pf = PrefightPlan {
+            matchup_label: "Test".into(),
+            is_exact_matchup: true,
+            deck_size: 3,
+            backpack_size: 1,
+            loose_stones_count: 1,
+            base_score: 0.0,
+            opt_score: 100.0,
+            base_proj_hp: 20.0,
+            opt_proj_hp: 25.0,
+            base_lethal_pct: 0.0,
+            opt_lethal_pct: 25.0,
+            danger_tags: vec![],
+            swaps: vec![DeckSwapRec {
+                out_code: Some("004[0]".into()),
+                out_name: "Concentrate".into(),
+                in_code: "001[1]".into(),
+                in_name: "Slash+".into(),
+                score_delta: 50.0,
+                hp_delta: 3.0,
+                reason: "Upgrade".into(),
+            }],
+            stone_recs: vec![StoneSocketRec {
+                stone_id: "12".into(),
+                stone_name: "Green Void Stone".into(),
+                target_code: "001[1]".into(),
+                target_name: "Slash+".into(),
+                score_delta: 30.0,
+                reason: "Guaranteed T1".into(),
+            }],
+            compute_us: 1000,
+        };
+
+        let mut ap = AutoplayState::new(false, 1.0);
+        assert_eq!(ap.enqueue_prefight_plan(&st, &pf), 3);
+
+        // 1. On `rm_prefight`: clicks live `obj_ui_deck` button to open Deck Manager!
+        let op1 = ap.prefight_queue.front().unwrap().clone();
+        assert!(matches!(
+            decide_prefight_apply_step(&st, &op1),
+            PrefightMouseAction::Click { gx, gy, .. } if (gx - 1780.0).abs() < 1.0 && (gy - 960.0).abs() < 1.0
+        ));
+
+        // 2. Inside `rm_deckmanager`: drags Deck card (`obj_card_tile`) into Backpack zone (`x1..x2`)!
+        st.room_name = "rm_deckmanager".into();
+        st.dm_deck_tiles = vec![
+            LiveCardTile { code: "004[0]".into(), is_interactable: true, x: 250.0, y: 420.0 },
+        ];
+        assert!(matches!(
+            decide_prefight_apply_step(&st, &op1),
+            PrefightMouseAction::Drag { x0, y0, x1, .. } if (x0 - 250.0).abs() < 1.0 && (y0 - 420.0).abs() < 1.0 && x1 > 500.0 && x1 < 1620.0
+        ));
+
+        // After 1 copy of 004[0] moves to backpack, op1 reports AlreadyDone!
+        st.deck.remove(0);
+        assert_eq!(decide_prefight_apply_step(&st, &op1), PrefightMouseAction::AlreadyDone);
+        ap.prefight_queue.pop_front();
+
+        // 3. Off-screen Backpack card (`obj_card_base`) triggers Scroll first, then Drag into Deck zone (`0..x1`)!
+        let op2 = ap.prefight_queue.front().unwrap().clone();
+        st.dm_bp_cards = vec![
+            LiveCardTile { code: "001[1]".into(), is_interactable: false, x: 900.0, y: 1060.0 },
+        ];
+        assert!(matches!(
+            decide_prefight_apply_step(&st, &op2),
+            PrefightMouseAction::Scroll { delta, .. } if delta < 0
+        ));
+        st.dm_bp_cards[0].y = 500.0;
+        st.dm_bp_cards[0].is_interactable = true;
+        assert!(matches!(
+            decide_prefight_apply_step(&st, &op2),
+            PrefightMouseAction::Drag { x0, y0, x1, .. } if (x0 - 900.0).abs() < 1.0 && (y0 - 500.0).abs() < 1.0 && x1 < 500.0
+        ));
+        st.deck.push("001[1]".into());
+        assert_eq!(decide_prefight_apply_step(&st, &op2), PrefightMouseAction::AlreadyDone);
+        ap.prefight_queue.pop_front();
+
+        // 4. Loose Void Stone (`obj_voidstone`) drags directly onto newly added Deck tile `001[1]`!
+        let op3 = ap.prefight_queue.front().unwrap().clone();
+        st.dm_deck_tiles.push(LiveCardTile { code: "001[1]".into(), is_interactable: true, x: 250.0, y: 520.0 });
+        st.dm_void_stones = vec![LiveVoidStoneUi { stone_id: "12".into(), count: 1, x: 1760.0, y: 310.0 }];
+        assert!(matches!(
+            decide_prefight_apply_step(&st, &op3),
+            PrefightMouseAction::Drag { x0, y0, x1, y1, .. }
+                if (x0 - 1760.0).abs() < 1.0 && (y0 - 310.0).abs() < 1.0 && (x1 - 250.0).abs() < 1.0 && (y1 - 520.0).abs() < 1.0
+        ));
+        st.loose_void_stones.clear();
+        assert_eq!(decide_prefight_apply_step(&st, &op3), PrefightMouseAction::AlreadyDone);
     }
 }

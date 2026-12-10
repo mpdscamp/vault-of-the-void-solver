@@ -54,6 +54,7 @@ const DT_CENTER: u32 = 0x0000_0001;
 const DT_RIGHT: u32 = 0x0000_0002;
 const DT_SINGLELINE: u32 = 0x0000_0020;
 const DT_VCENTER: u32 = 0x0000_0004;
+const DT_NOPREFIX: u32 = 0x0000_0800;
 const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 const PM_REMOVE: u32 = 0x0001;
 const HWND_TOPMOST: isize = -1;
@@ -623,7 +624,7 @@ impl Canvas {
                 wt.as_ptr(),
                 (wt.len() as i32) - 1,
                 &mut rc,
-                flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         }
 
@@ -1359,12 +1360,12 @@ fn render_hud(
                         }
                     }
 
-                    let footer = if s.room_name == "rm_prefight" {
-                        "Open Deck Manager to swap · updates live · F10 Hide HUD"
+                    let footer = if has_recs {
+                        "F11 Auto-Apply Swaps & Stones · F10 Hide · Esc Stop"
                     } else if pf.is_exact_matchup {
-                        "Live-linked to next fight · updates as you swap · F10 Hide"
+                        "Deck optimal for next fight · updates live · F10 Hide"
                     } else {
-                        "General floor matchup · enter Pre-Fight for exact enemy opt"
+                        "General floor matchup · enter Pre-Fight for exact opt"
                     };
                     c.draw_text(
                         footer,
@@ -1373,7 +1374,7 @@ fn render_hud(
                         panel_w - pad * 2 - 4,
                         18,
                         c.font_small,
-                        COL_TEXT_MUTED,
+                        if has_recs { COL_GOLD_BRIGHT } else { COL_TEXT_MUTED },
                         DT_LEFT,
                         false,
                     );

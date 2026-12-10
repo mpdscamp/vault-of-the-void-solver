@@ -13,7 +13,8 @@ mod prefight;
 mod rng;
 
 use crate::autoplay::{
-    clamp_speed, execute_next_step, load_saved_speed, save_speed_setting, AutoplayState,
+    clamp_speed, execute_next_prefight_step, execute_next_step, load_saved_speed,
+    save_speed_setting, AutoplayState,
 };
 use crate::engine::{sample_battle_state, solve_fight, FightPlan};
 use crate::gamedata::{GameDb, DEFAULT_GAME_DIR};
@@ -131,7 +132,8 @@ fn parse_args() -> CliArgs {
                        F8                        Toggle Autoplayer ON/OFF\n\
                        F6 / F7                   Decrease / Increase Autoplayer speed\n\
                        F10                       Toggle HUD Overlay Show/Hide live\n\
-                       Esc or F9                 Emergency Stop Autoplayer immediately"
+                       F11                       Auto-apply Pre-Fight swaps & Void Stone sockets\n\
+                       Esc or F9                 Emergency Stop Autoplayer / Pre-Fight apply"
                 );
                 std::process::exit(0);
             }
@@ -655,7 +657,7 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
         ap.speed
     );
     println!(
-        "[votv_solver] Hotkeys: F8 Auto ON/OFF | F6/F7 speed -/+ | F10 Show/Hide HUD | Esc/F9 emergency stop."
+        "[votv_solver] Hotkeys: F8 Auto ON/OFF | F6/F7 speed -/+ | F10 Show/Hide HUD | F11 Apply Pre-Fight | Esc/F9 stop."
     );
 
     let mut reader: Option<VotvReader> = None;
@@ -680,13 +682,36 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
     );
 
     loop {
-        // 1. Poll global hotkeys (40 Hz) for instant F8 / F6 / F7 / F10 / Esc / F9 response
+        // 1. Poll global hotkeys (40 Hz) for instant F8 / F6 / F7 / F10 / F11 / Esc / F9 response
         if ap.poll_hotkeys() {
             if (ap.speed - saved_speed).abs() >= 0.005 {
                 save_speed_setting(ap.speed);
                 saved_speed = ap.speed;
             }
-            if ap.hud_visible != last_hud_visible {
+            if ap.prefight_apply_pressed {
+                ap.prefight_apply_pressed = false;
+                if ap.is_applying_prefight() {
+                    ap.cancel_prefight_apply(Some("F11 CANCELLED"));
+                    println!("[votv_solver] F11: Cancelled Pre-Fight auto-apply.");
+                } else if reader.as_ref().is_some_and(|r| !r.is_safe_for_autoplay()) {
+                    ap.status_text = "Game updated — RVAs shifted".to_string();
+                } else if let (Some(ref st), Some(ref pf)) = (&last_state, &last_prefight) {
+                    if st.in_prefight && !st.in_battle {
+                        let queued = ap.enqueue_prefight_plan(st, pf);
+                        if queued == 0 {
+                            ap.status_text = "DECK ALREADY OPTIMAL ✓".to_string();
+                            println!("[votv_solver] F11: Current deck is already optimal.");
+                        } else {
+                            force_ram_poll = true;
+                            println!(
+                                "[votv_solver] F11: Applying {queued} Pre-Fight Deck/Stone steps (press F11 or Esc to cancel)..."
+                            );
+                        }
+                    }
+                } else {
+                    println!("[votv_solver] F11: Enter Pre-Fight or Deck Manager to apply deck suggestions.");
+                }
+            } else if ap.hud_visible != last_hud_visible {
                 last_hud_visible = ap.hud_visible;
                 if !ap.hud_visible {
                     if let Some(ref mut ov) = overlay {
@@ -800,6 +825,7 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                     last_rendered_fp = 0;
                     last_rect = None;
                     was_in_battle = false;
+                    ap.cancel_prefight_apply(None);
                     ap.last_acted_fp = 0;
                     ap.same_fp_retries = 0;
                     if let Some(ref mut ov) = overlay {
@@ -817,6 +843,9 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                         if ap.enabled {
                             ap.status_text = format!("AUTO ON ({:.2}x) · Standby", ap.speed);
                         }
+                    }
+                    if (!snap.in_prefight || snap.in_battle) && ap.is_applying_prefight() {
+                        ap.cancel_prefight_apply(None);
                     }
                     was_in_battle = snap.in_battle;
 
@@ -843,27 +872,30 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                             last_prefight = None;
                         } else if snap.in_prefight && !snap.deck.is_empty() {
                             last_plan = None;
-                            let pf = optimize_prefight(&snap, db);
-                            let summary = format!(
-                                "PRE|{}|{}|{}|{}",
-                                snap.room_name,
-                                pf.matchup_label,
-                                pf.swaps
-                                    .iter()
-                                    .map(|s| format!("{}->{}", s.out_name, s.in_name))
-                                    .collect::<Vec<_>>()
-                                    .join(","),
-                                pf.stone_recs
-                                    .iter()
-                                    .map(|s| format!("{}->{}", s.stone_name, s.target_name))
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            );
-                            if summary != last_printed_summary {
-                                print_prefight_plan("LIVE PRE-FIGHT DECK OPTIMIZER", &snap, &pf);
-                                last_printed_summary = summary;
+                            // Skip expensive re-optimization mid-F11 swap queue; recompute once the queue finishes!
+                            if !ap.is_applying_prefight() {
+                                let pf = optimize_prefight(&snap, db);
+                                let summary = format!(
+                                    "PRE|{}|{}|{}|{}",
+                                    snap.room_name,
+                                    pf.matchup_label,
+                                    pf.swaps
+                                        .iter()
+                                        .map(|s| format!("{}->{}", s.out_name, s.in_name))
+                                        .collect::<Vec<_>>()
+                                        .join(","),
+                                    pf.stone_recs
+                                        .iter()
+                                        .map(|s| format!("{}->{}", s.stone_name, s.target_name))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                );
+                                if summary != last_printed_summary {
+                                    print_prefight_plan("LIVE PRE-FIGHT DECK OPTIMIZER", &snap, &pf);
+                                    last_printed_summary = summary;
+                                }
+                                last_prefight = Some(pf);
                             }
-                            last_prefight = Some(pf);
                         } else {
                             last_plan = None;
                             last_prefight = None;
@@ -873,11 +905,28 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                             }
                         }
                         last_state = Some(snap);
+                    } else if ap.is_applying_prefight() {
+                        // Keep live Deck Manager card/stone coordinates fresh while scrolling or opening Deck Manager
+                        last_state = Some(snap);
                     }
 
-                    // 4. Execute next optimal Autoplayer action when safe, RVAs verified, & game window focused
-                    if ap.enabled && !r.is_safe_for_autoplay() {
+                    // 4. Execute `F11` Pre-Fight Deck/Stone queue OR Battle Autoplayer when safe & game focused
+                    if (ap.enabled || ap.is_applying_prefight()) && !r.is_safe_for_autoplay() {
+                        ap.cancel_prefight_apply(None);
                         ap.set_enabled(false, Some("Game updated — RVAs shifted"));
+                    } else if ap.is_applying_prefight() && !dragging_slider {
+                        if let (Some(game_rect), Some(ref st)) = (rect, &last_state) {
+                            let was_active = ap.is_applying_prefight();
+                            if execute_next_prefight_step(st, game_rect, &mut ap) {
+                                force_ram_poll = true;
+                                if was_active && !ap.is_applying_prefight() {
+                                    // Queue completed — force immediate re-solve & HUD refresh on the updated deck!
+                                    last_fp = 0;
+                                    last_rendered_fp = 0;
+                                    println!("[votv_solver] F11: Pre-Fight suggestions applied.");
+                                }
+                            }
+                        }
                     } else if ap.enabled && !dragging_slider {
                         if let (Some(game_rect), Some(ref st), Some(ref plan)) =
                             (rect, &last_state, &last_plan)

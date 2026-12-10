@@ -223,6 +223,14 @@ pub struct LiveCardTile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveVoidStoneUi {
+    pub stone_id: String,
+    pub count: i32,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveBattleState {
     pub in_battle: bool,
     pub in_prefight: bool,
@@ -331,6 +339,15 @@ pub struct LiveBattleState {
     pub deckviewer_card_count: i32,
     pub deckviewer_cards: Vec<LiveCardTile>,
     pub pet_select_end_xy: Option<[f32; 2]>,
+    // Live Deck Manager & Pre-Fight UI geometry for `F11` Apply Pre-Fight Suggestions
+    pub dm_x1: f32,
+    pub dm_x2: f32,
+    pub dm_top: f32,
+    pub dm_bottom: f32,
+    pub dm_deck_tiles: Vec<LiveCardTile>,
+    pub dm_bp_cards: Vec<LiveCardTile>,
+    pub dm_void_stones: Vec<LiveVoidStoneUi>,
+    pub deck_button_xy: Option<[f32; 2]>,
 }
 
 impl LiveBattleState {
@@ -1939,6 +1956,84 @@ impl VotvReader {
                     });
                 }
             }
+
+            // Read live Deck Manager & Pre-Fight UI instances (`obj_deckmanager_ini`, `obj_card_tile`,
+            // `obj_card_base`, `obj_voidstone`, `obj_ui_deck`) for `F11` Apply Pre-Fight Suggestions!
+            let in_dm = st.room_name == "rm_deckmanager";
+            for (ptr, name, _, x, y) in &insts {
+                if name == "obj_ui_deck" {
+                    let iv = self.read_yyobj_vars(*ptr);
+                    let vis = iv.get("is_visible").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let dis = iv.get("is_disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if vis && !dis && *x > 1.0 && *y > 1.0 {
+                        st.deck_button_xy = Some([*x, *y]);
+                    }
+                } else if in_dm && name == "obj_deckmanager_ini" {
+                    let iv = self.read_yyobj_vars(*ptr);
+                    st.dm_x1 = iv.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    st.dm_x2 = iv.get("x2").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    st.dm_top = iv.get("top").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    st.dm_bottom = iv.get("bottom").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                } else if in_dm && name == "obj_card_tile" {
+                    let iv = self.read_yyobj_vars(*ptr);
+                    let is_tooltip = iv.get("is_tooltip_card").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let cnt = iv.get("count").and_then(|v| v.as_i32()).unwrap_or(1);
+                    if !is_tooltip && cnt > 0 {
+                        if let Some(code) = iv.get("card_number").and_then(|v| v.as_str()) {
+                            if !code.is_empty() {
+                                let vis = iv.get("is_visible").and_then(|v| v.as_bool()).unwrap_or(true);
+                                let inter = iv.get("is_interactable").and_then(|v| v.as_bool()).unwrap_or(true);
+                                st.dm_deck_tiles.push(LiveCardTile {
+                                    code: code.to_string(),
+                                    is_interactable: vis && inter,
+                                    x: *x,
+                                    y: *y,
+                                });
+                            }
+                        }
+                    }
+                } else if in_dm && name == "obj_card_base" {
+                    let iv = self.read_yyobj_vars(*ptr);
+                    let is_dm_card = iv.get("deck_manager_card").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let is_tooltip = iv.get("is_tooltip_card").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let cnt = iv.get("count").and_then(|v| v.as_i32()).unwrap_or(1);
+                    if is_dm_card && !is_tooltip && cnt > 0 {
+                        if let Some(code) = iv.get("card_number").and_then(|v| v.as_str()) {
+                            if !code.is_empty() {
+                                let vis = iv.get("is_visible").and_then(|v| v.as_bool()).unwrap_or(true);
+                                let inter = iv.get("is_interactable").and_then(|v| v.as_bool()).unwrap_or(true);
+                                st.dm_bp_cards.push(LiveCardTile {
+                                    code: code.to_string(),
+                                    is_interactable: vis && inter,
+                                    x: *x,
+                                    y: *y,
+                                });
+                            }
+                        }
+                    }
+                } else if in_dm && name == "obj_voidstone" {
+                    let iv = self.read_yyobj_vars(*ptr);
+                    let cnt = iv.get("count").and_then(|v| v.as_i32()).unwrap_or(0);
+                    let vis = iv.get("is_visible").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if vis && cnt > 0 {
+                        let sid = iv.get("void_stone_number").and_then(|v| match v {
+                            GmVal::Str(s) if !s.is_empty() => Some(s.clone()),
+                            other => other.as_i32().map(|i| i.to_string()),
+                        });
+                        if let Some(stone_id) = sid {
+                            st.dm_void_stones.push(LiveVoidStoneUi {
+                                stone_id,
+                                count: cnt,
+                                x: *x,
+                                y: *y,
+                            });
+                        }
+                    }
+                }
+            }
+            st.dm_deck_tiles.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+            st.dm_bp_cards.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+            st.dm_void_stones.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
         }
 
         st
