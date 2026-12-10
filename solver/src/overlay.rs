@@ -7,6 +7,7 @@
 use crate::autoplay::{slider_t_to_speed, speed_to_slider_t};
 use crate::engine::{FightPlan, StepKind};
 use crate::mem::LiveBattleState;
+use crate::prefight::PrefightPlan;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
@@ -870,7 +871,7 @@ fn render_autoplay_bar(c: &mut Canvas, ox: i32, oy: i32, w: i32, h: i32, ap: &Ov
     c.fill_diamond(knob_x, ty, 3, Color::rgb(24, 15, 42));
 
     // 3. Bottom status + hotkey hint row
-    let hint = format!("{}  ·  F8 Toggle · F6/F7 Speed · Esc Stop", ap.status_text);
+    let hint = format!("{} · F8 Auto · F6/F7 Spd · F10 HUD · Esc", ap.status_text);
     c.draw_text(
         &hint,
         ox + 8,
@@ -894,11 +895,23 @@ fn hud_ctrl_strip_rect(cw: i32) -> (i32, i32, i32, i32) {
     (px + pad, py + 51, (panel_w - pad * 2).max(200), CTRL_BAR_H)
 }
 
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut it = s.chars();
+    let taken: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
 /// Renders the full Vault of the Void Clairvoyant HUD + tactical card/target badges onto `c`.
+#[allow(clippy::too_many_arguments)]
 fn render_hud(
     c: &mut Canvas,
     state: Option<&LiveBattleState>,
     plan: Option<&FightPlan>,
+    prefight: Option<&PrefightPlan>,
     status_line: &str,
     autoplay: &OverlayAutoplayInfo,
     embed_ctrl_bar: bool,
@@ -989,6 +1002,27 @@ fn render_hud(
         } else {
             136 + ctrl_extra
         }
+    } else if let (Some(st), Some(pf)) = (state, prefight) {
+        if st.in_prefight && !st.in_battle {
+            let mut h = 53 + ctrl_extra; // header + autoplay bar
+            h += 42 + 48; // matchup banner + 4 stat chips
+            if !pf.danger_tags.is_empty() {
+                h += 30;
+            }
+            h += 22; // swaps section header
+            h += if pf.swaps.is_empty() {
+                34
+            } else {
+                (pf.swaps.len().min(4) as i32) * 48
+            };
+            if !pf.stone_recs.is_empty() {
+                h += 12 + 22 + (pf.stone_recs.len().min(3) as i32) * 44;
+            }
+            h += 34; // footer tip + bottom frame padding
+            h.min(c.h - margin * 2)
+        } else {
+            136 + ctrl_extra
+        }
     } else {
         136 + ctrl_extra
     };
@@ -1032,9 +1066,11 @@ fn render_hud(
         true,
     );
 
-    // Live WELL512a badge
+    // Live WELL512a / Mode badge
     let badge_txt = match state {
         Some(st) if st.in_battle => format!("R{} · WELL512a", st.battle_round),
+        Some(st) if st.in_prefight && st.room_name == "rm_deckmanager" => "DECK MGR".into(),
+        Some(st) if st.in_prefight => "PRE-FIGHT".into(),
         Some(_) => "STANDBY".into(),
         None => "OFFLINE".into(),
     };
@@ -1067,6 +1103,284 @@ fn render_hud(
     let (st, pl) = match (state, plan) {
         (Some(s), Some(p)) if s.in_battle => (s, p),
         _ => {
+            // Pre-Fight / Deck Manager Optimizer panel!
+            if let (Some(s), Some(pf)) = (state, prefight) {
+                if s.in_prefight && !s.in_battle {
+                    let has_recs = !pf.swaps.is_empty() || !pf.stone_recs.is_empty();
+                    let short_matchup = truncate_label(&pf.matchup_label, 35);
+                    let (b_bg, b_bd, b_fg, b_title) = if has_recs {
+                        (
+                            COL_AMBER_BG,
+                            COL_GOLD_BRIGHT,
+                            COL_GOLD_BRIGHT,
+                            format!("✦  {short_matchup}"),
+                        )
+                    } else {
+                        (
+                            Color::rgba(18, 62, 42, 225),
+                            COL_EMERALD,
+                            COL_EMERALD,
+                            format!("✓  OPTIMAL · {short_matchup}"),
+                        )
+                    };
+                    c.fill_rounded(px + pad, cy, panel_w - pad * 2, 34, 7, b_bg);
+                    c.stroke_rounded(px + pad, cy, panel_w - pad * 2, 34, 7, 1.4, b_bd);
+                    c.draw_text(
+                        &b_title,
+                        px + pad + 6,
+                        cy,
+                        panel_w - pad * 2 - 12,
+                        34,
+                        c.font_badge,
+                        b_fg,
+                        DT_CENTER,
+                        true,
+                    );
+                    cy += 42;
+
+                    // 4 compact Pre-Fight stat chips
+                    let chip_gap = 6;
+                    let chip_w = (panel_w - pad * 2 - chip_gap * 3) / 4;
+                    let deck_col = match pf.deck_size.cmp(&20) {
+                        std::cmp::Ordering::Equal => COL_EMERALD,
+                        std::cmp::Ordering::Less => COL_CORAL,
+                        std::cmp::Ordering::Greater => COL_GOLD_BRIGHT,
+                    };
+                    let bp_val = if pf.loose_stones_count > 0 {
+                        format!("{} · {}◆", pf.backpack_size, pf.loose_stones_count)
+                    } else {
+                        format!("{}", pf.backpack_size)
+                    };
+                    let hp_val = if (pf.opt_proj_hp - pf.base_proj_hp).abs() >= 0.4 {
+                        format!("{:.0}→{:.0}", pf.base_proj_hp, pf.opt_proj_hp)
+                    } else {
+                        format!("{:.0}/{}", pf.opt_proj_hp, s.max_hp.max(1))
+                    };
+                    let hp_col = if pf.opt_proj_hp + 0.2 >= pf.base_proj_hp {
+                        COL_EMERALD
+                    } else {
+                        COL_CORAL
+                    };
+                    let chips = [
+                        ("DECK", format!("{}/20", pf.deck_size), deck_col),
+                        ("BACKPACK", bp_val, COL_AMETHYST),
+                        ("2T HP", hp_val, hp_col),
+                        ("TIME", format!("{:.1}ms", pf.compute_us as f64 / 1000.0), COL_CYAN),
+                    ];
+                    for (i, (k, v, vc)) in chips.iter().enumerate() {
+                        let cx = px + pad + (i as i32) * (chip_w + chip_gap);
+                        c.fill_rounded(cx, cy, chip_w, 38, 6, COL_PANEL_INNER);
+                        c.stroke_rounded(cx, cy, chip_w, 38, 6, 1.0, Color::rgba(92, 72, 128, 160));
+                        c.draw_text(k, cx, cy + 2, chip_w, 15, c.font_small, COL_TEXT_MUTED, DT_CENTER, false);
+                        c.draw_text(v, cx, cy + 16, chip_w, 20, c.font_bold, *vc, DT_CENTER, true);
+                    }
+                    cy += 48;
+
+                    // Enemy Passive / Matchup Danger Alert Strip
+                    if !pf.danger_tags.is_empty() {
+                        let danger_line = format!(
+                            "⚠  {}",
+                            truncate_label(&pf.danger_tags.iter().take(3).cloned().collect::<Vec<_>>().join(" · "), 60)
+                        );
+                        c.fill_rounded(px + pad, cy, panel_w - pad * 2, 23, 5, COL_CRIMSON_BG);
+                        c.stroke_rounded(px + pad, cy, panel_w - pad * 2, 23, 5, 1.0, COL_CRIMSON_BD);
+                        c.draw_text(
+                            &danger_line,
+                            px + pad + 8,
+                            cy + 1,
+                            panel_w - pad * 2 - 16,
+                            21,
+                            c.font_small,
+                            Color::rgb(255, 224, 224),
+                            DT_LEFT,
+                            false,
+                        );
+                        cy += 30;
+                    }
+
+                    // Deck <-> Backpack Swap Recommendations
+                    c.draw_text(
+                        &format!("BACKPACK ↔ DECK SWAPS  ({} rec)", pf.swaps.len()),
+                        px + pad,
+                        cy,
+                        panel_w - pad * 2,
+                        18,
+                        c.font_section,
+                        COL_GOLD,
+                        DT_LEFT,
+                        false,
+                    );
+                    cy += 22;
+
+                    if pf.swaps.is_empty() {
+                        c.fill_rounded(px + pad, cy, panel_w - pad * 2, 28, 5, Color::rgba(22, 34, 30, 195));
+                        c.stroke_rounded(px + pad, cy, panel_w - pad * 2, 28, 5, 1.0, Color::rgba(72, 168, 118, 150));
+                        let msg = if pf.backpack_size == 0 {
+                            "Backpack is empty — deck ready as-is."
+                        } else {
+                            "Current 20-card deck already optimal for this fight!"
+                        };
+                        c.draw_text(
+                            msg,
+                            px + pad + 10,
+                            cy + 4,
+                            panel_w - pad * 2 - 20,
+                            20,
+                            c.font_small,
+                            COL_EMERALD,
+                            DT_LEFT,
+                            false,
+                        );
+                        cy += 34;
+                    } else {
+                        for (idx, sw) in pf.swaps.iter().take(4).enumerate() {
+                            c.fill_rounded(px + pad, cy, panel_w - pad * 2, 42, 5, Color::rgba(28, 21, 44, 210));
+                            c.stroke_rounded(px + pad, cy, panel_w - pad * 2, 42, 5, 1.0, Color::rgba(104, 80, 146, 155));
+                            let ncx = px + pad + 14;
+                            let ncy = cy + 21;
+                            let ring_col = if sw.out_code.is_none() { COL_EMERALD } else { COL_GOLD_BRIGHT };
+                            c.fill_circle(ncx, ncy, 10.0, Color::rgba(52, 34, 86, 240));
+                            c.stroke_circle(ncx, ncy, 10.0, 1.2, ring_col);
+                            c.draw_text(
+                                &(idx + 1).to_string(),
+                                ncx - 10,
+                                ncy - 10,
+                                20,
+                                20,
+                                c.font_small,
+                                COL_TEXT_MAIN,
+                                DT_CENTER,
+                                false,
+                            );
+
+                            let main_lbl = if sw.out_code.is_none() {
+                                format!("ADD  {}", truncate_label(&sw.in_name, 26))
+                            } else {
+                                format!(
+                                    "{} → {}",
+                                    truncate_label(&sw.out_name, 14),
+                                    truncate_label(&sw.in_name, 15)
+                                )
+                            };
+                            c.draw_text(
+                                &main_lbl,
+                                px + pad + 30,
+                                cy + 2,
+                                panel_w - pad * 2 - 100,
+                                20,
+                                c.font_body,
+                                if sw.out_code.is_none() { COL_EMERALD } else { COL_TEXT_MAIN },
+                                DT_LEFT,
+                                true,
+                            );
+                            let (delta_txt, delta_col) = if sw.hp_delta >= 0.4 {
+                                (format!("+{:.1} HP", sw.hp_delta), COL_EMERALD)
+                            } else if sw.score_delta >= 5.0 {
+                                (format!("+{:.0} EV", sw.score_delta), COL_GOLD_BRIGHT)
+                            } else {
+                                ("UPGRADE".into(), COL_CYAN)
+                            };
+                            c.draw_text(
+                                &delta_txt,
+                                px + panel_w - pad - 72,
+                                cy + 3,
+                                66,
+                                18,
+                                c.font_small,
+                                delta_col,
+                                DT_RIGHT,
+                                false,
+                            );
+                            c.draw_text(
+                                &truncate_label(&sw.reason, 46),
+                                px + pad + 30,
+                                cy + 22,
+                                panel_w - pad * 2 - 38,
+                                17,
+                                c.font_small,
+                                COL_TEXT_SUB,
+                                DT_LEFT,
+                                false,
+                            );
+                            cy += 48;
+                        }
+                    }
+
+                    // Loose Void Stone Socket Recommendations
+                    if !pf.stone_recs.is_empty() {
+                        cy += 4;
+                        c.fill_rect(px + pad, cy, panel_w - pad * 2, 1, COL_GOLD_DIM);
+                        cy += 7;
+                        c.draw_text(
+                            "VOID STONE SOCKETS",
+                            px + pad,
+                            cy,
+                            panel_w - pad * 2,
+                            18,
+                            c.font_section,
+                            COL_AMETHYST,
+                            DT_LEFT,
+                            false,
+                        );
+                        cy += 22;
+
+                        for sr in pf.stone_recs.iter().take(3) {
+                            c.fill_rounded(px + pad, cy, panel_w - pad * 2, 38, 5, Color::rgba(32, 20, 56, 205));
+                            c.stroke_rounded(px + pad, cy, panel_w - pad * 2, 38, 5, 1.0, Color::rgba(148, 96, 235, 165));
+                            c.fill_diamond(px + pad + 14, cy + 19, 5, COL_CYAN);
+                            let line1 = format!(
+                                "{} → {}",
+                                truncate_label(&sr.stone_name, 22),
+                                truncate_label(&sr.target_name, 20)
+                            );
+                            c.draw_text(
+                                &line1,
+                                px + pad + 28,
+                                cy + 2,
+                                panel_w - pad * 2 - 36,
+                                19,
+                                c.font_body,
+                                COL_TEXT_MAIN,
+                                DT_LEFT,
+                                true,
+                            );
+                            c.draw_text(
+                                &truncate_label(&sr.reason, 48),
+                                px + pad + 28,
+                                cy + 20,
+                                panel_w - pad * 2 - 36,
+                                16,
+                                c.font_small,
+                                COL_CYAN,
+                                DT_LEFT,
+                                false,
+                            );
+                            cy += 44;
+                        }
+                    }
+
+                    let footer = if s.room_name == "rm_prefight" {
+                        "Open Deck Manager to swap · updates live · F10 Hide HUD"
+                    } else if pf.is_exact_matchup {
+                        "Live-linked to next fight · updates as you swap · F10 Hide"
+                    } else {
+                        "General floor matchup · enter Pre-Fight for exact enemy opt"
+                    };
+                    c.draw_text(
+                        footer,
+                        px + pad + 2,
+                        cy + 4,
+                        panel_w - pad * 2 - 4,
+                        18,
+                        c.font_small,
+                        COL_TEXT_MUTED,
+                        DT_LEFT,
+                        false,
+                    );
+                    return;
+                }
+            }
+
             c.draw_text(
                 status_line,
                 px + pad,
@@ -1079,7 +1393,7 @@ fn render_hud(
                 true,
             );
             c.draw_text(
-                "Enter a fight — solver reads exact deck & WELL512a live.",
+                "Enter Pre-Fight or Battle · F10 toggles HUD visibility.",
                 px + pad,
                 cy + 34,
                 panel_w - pad * 2,
@@ -1302,7 +1616,7 @@ pub fn render_preview_bmp(
     out_path: &Path,
 ) -> Result<(), String> {
     let mut canvas = Canvas::new(1920, 1080)?;
-    render_hud(&mut canvas, Some(state), Some(plan), "PREVIEW MODE", autoplay, true);
+    render_hud(&mut canvas, Some(state), Some(plan), None, "PREVIEW MODE", autoplay, true);
     // Composite over a dark gothic-void battlefield backdrop so markers & panel transparency are clear
     let mut backdrop = Canvas::new(1920, 1080)?;
     backdrop.fill_vgrad_rounded(
@@ -1348,6 +1662,81 @@ pub fn render_preview_bmp(
     }
 
     // Alpha-composite overlay canvas onto backdrop
+    let total = (1920 * 1080) as usize;
+    unsafe {
+        for i in 0..total {
+            let o = i * 4;
+            let sb = *canvas.bits.add(o) as u32;
+            let sg = *canvas.bits.add(o + 1) as u32;
+            let sr = *canvas.bits.add(o + 2) as u32;
+            let sa = *canvas.bits.add(o + 3) as u32;
+            if sa == 0 {
+                continue;
+            }
+            let inv = 255 - sa;
+            let db = *backdrop.bits.add(o) as u32;
+            let dg = *backdrop.bits.add(o + 1) as u32;
+            let dr = *backdrop.bits.add(o + 2) as u32;
+            *backdrop.bits.add(o) = (sb + (db * inv + 127) / 255).min(255) as u8;
+            *backdrop.bits.add(o + 1) = (sg + (dg * inv + 127) / 255).min(255) as u8;
+            *backdrop.bits.add(o + 2) = (sr + (dr * inv + 127) / 255).min(255) as u8;
+            *backdrop.bits.add(o + 3) = 255;
+        }
+    }
+    backdrop.save_bmp(out_path, None)
+}
+
+/// Renders a standalone 1920x1080 preview BMP showcasing the Pre-Fight Deck, Backpack &
+/// Void Stone Optimizer HUD over a stylized Pre-Fight enemy preview screen (`--preview-prefight`).
+pub fn render_prefight_preview_bmp(
+    state: &LiveBattleState,
+    prefight: &PrefightPlan,
+    autoplay: &OverlayAutoplayInfo,
+    out_path: &Path,
+) -> Result<(), String> {
+    let mut canvas = Canvas::new(1920, 1080)?;
+    render_hud(
+        &mut canvas,
+        Some(state),
+        None,
+        Some(prefight),
+        "PRE-FIGHT PREVIEW",
+        autoplay,
+        true,
+    );
+    let mut backdrop = Canvas::new(1920, 1080)?;
+    backdrop.fill_vgrad_rounded(
+        0,
+        0,
+        1920,
+        1080,
+        0,
+        Color::rgb(20, 13, 32),
+        Color::rgb(8, 5, 14),
+    );
+    backdrop.draw_text(
+        &format!("PRE-FIGHT: {}", prefight.matchup_label.to_uppercase()),
+        120,
+        74,
+        1180,
+        36,
+        backdrop.font_title,
+        COL_GOLD_BRIGHT,
+        DT_LEFT,
+        true,
+    );
+    for (i, e) in state.prefight_enemies.iter().enumerate() {
+        let ex = 340 + (i as i32) * 280;
+        let ey = 460;
+        backdrop.fill_rounded(ex - 96, ey - 120, 192, 230, 12, Color::rgba(38, 24, 56, 200));
+        backdrop.stroke_rounded(ex - 96, ey - 120, 192, 230, 12, 1.5, COL_GOLD_DIM);
+        backdrop.draw_text(&e.name, ex - 90, ey + 42, 180, 22, backdrop.font_body, COL_TEXT_MAIN, DT_CENTER, true);
+        let hp_txt = format!("HP {} · AP {}", e.hp, e.ap);
+        backdrop.draw_text(&hp_txt, ex - 90, ey + 66, 180, 18, backdrop.font_small, COL_CORAL, DT_CENTER, false);
+        if !e.passive.is_empty() {
+            backdrop.draw_text(&e.passive, ex - 90, ey + 86, 180, 18, backdrop.font_small, COL_GOLD, DT_CENTER, false);
+        }
+    }
     let total = (1920 * 1080) as usize;
     unsafe {
         for i in 0..total {
@@ -1778,11 +2167,13 @@ impl LiveOverlay {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         target_rect: Option<Rect>,
         state: Option<&LiveBattleState>,
         plan: Option<&FightPlan>,
+        prefight: Option<&PrefightPlan>,
         status_line: &str,
         autoplay: &OverlayAutoplayInfo,
     ) {
@@ -1801,7 +2192,7 @@ impl LiveOverlay {
         self.last_ap = autoplay.clone();
         self.visible = true;
 
-        render_hud(&mut self.canvas, state, plan, status_line, autoplay, false);
+        render_hud(&mut self.canvas, state, plan, prefight, status_line, autoplay, false);
 
         let pt_dst = Point { x: self.rect.left, y: self.rect.top };
         let sz = Size { cx: self.canvas.w, cy: self.canvas.h };

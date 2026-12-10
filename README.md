@@ -4,7 +4,8 @@ Read-only, non-intrusive battle solver, gothic-void overlay, and safe Win32 `Sen
 
 - **Zero game files modified, zero DLL injection**: reads live GameMaker YYC memory via `ReadProcessMemory` (`PROCESS_VM_READ`), including the exact ordered draw pile (`deck`) and live `WELL512a` PRNG state (`array_shuffle_ext`).
 - **Full GameData coverage**: dynamically compiles all 10 `GameData/*.json` tables — all **5 classes**, **596 cards**, **506 relics/items**, **163 buffs**, **51 spells**, **14 potions**, **28 void stones**, **46 zeals**, **115 enemies** (`70/70` enemy passives), **290 enemy abilities**, and **50 challenge coins** + in-battle Impossible+ Instability modifiers (`011`, `012`, `019`, `022`).
-- **In-game Autoplayer & Speed Slider (`0.25x`–`5.00x`)**: click **AUTO ON/OFF** or drag the Speed Slider right inside the top-right HUD without stealing focus from Vault of the Void. Your chosen speed persists automatically in `solver_settings.json`.
+- **Pre-Fight Deck, Backpack & Void Stone Optimizer**: automatically reads the upcoming encounter on Pre-Fight (`rm_prefight`) and stays live-linked while you swap cards in Deck Manager (`rm_deckmanager`), running CRN 2-turn `SimFight` Monte-Carlo evaluation + enemy passive danger analysis to recommend exact Backpack ↔ Deck swaps and Void Stone sockets.
+- **In-game Autoplayer, Speed Slider (`0.25x`–`5.00x`) & Live HUD Toggle (`F10`)**: click **AUTO ON/OFF** or drag the Speed Slider right inside the top-right HUD without stealing focus from Vault of the Void, or press `F10` anytime to show/hide the overlay. Your chosen speed persists automatically in `solver_settings.json`.
 
 ---
 
@@ -47,9 +48,10 @@ The solver starts automatically with Vault of the Void (`--exit-with-game --hide
 | `--no-overlay` | Console-only mode (no Win32 overlay) |
 | `--verify` | Attach read-only, check PE build + `WELL512a` + globals, and exit |
 | `--dump` | Dump live battle state and optimal plan as JSON, then exit |
-| `--bench` | Run Turn-0 Lethal and Multi-Turn Clairvoyant benchmarks |
+| `--bench` | Run Turn-0 Lethal, Multi-Turn Clairvoyant, and Pre-Fight Optimizer benchmarks |
 | `--preview <out.bmp>` | Render 1920×1080 overlay preview BMP (Turn-0 Lethal) |
 | `--preview-multiturn <out.bmp>` | Render 1920×1080 overlay preview BMP (Multi-Turn Clairvoyant) |
+| `--preview-prefight <out.bmp>` | Render 1920×1080 overlay preview BMP (Pre-Fight Deck & Backpack Optimizer) |
 | `--game-dir <path>` | Override Vault of the Void install directory |
 
 ---
@@ -62,6 +64,7 @@ The solver starts automatically with Vault of the Void (`--exit-with-game --hide
 | **HUD Speed Slider** | Drag smoothly from `0.25x` to `5.00x` (auto-saved on release) |
 | `F8` | Toggle Battle Autoplayer ON/OFF |
 | `F6` / `F7` | Decrease / Increase Autoplayer speed (auto-saved) |
+| `F10` | **Show / Hide HUD Overlay live** (auto-hides on Alt-Tab too; solver & hotkeys keep working) |
 | `Esc` or `F9` | **Emergency Stop** — immediately aborts mid-drag and releases mouse buttons |
 
 Built-in safety guards:
@@ -86,8 +89,9 @@ cargo build --release
 - [solver/src/gamedata.rs](solver/src/gamedata.rs) — Compiler for all 10 `GameData/*.json` tables and `Locale/locale_en.json`
 - [solver/src/rng.rs](solver/src/rng.rs) — Exact GameMaker `WELL512a` + `Seed_Set_Battle` + `RigAndShuffle`
 - [solver/src/mem.rs](solver/src/mem.rs) — Read-only Win32 RAM reader & PE/RVA safety guard
-- [solver/src/engine.rs](solver/src/engine.rs) — Multi-turn clairvoyant beam-search fight solver
-- [solver/src/autoplay.rs](solver/src/autoplay.rs) — Win32 `SendInput` battle autoplayer, hotkeys, and speed persistence
+- [solver/src/engine.rs](solver/src/engine.rs) — Multi-turn clairvoyant beam-search fight solver & CRN pre-fight evaluator
+- [solver/src/prefight.rs](solver/src/prefight.rs) — Pre-Fight Deck, Backpack & Void Stone matchup optimizer
+- [solver/src/autoplay.rs](solver/src/autoplay.rs) — Win32 `SendInput` battle autoplayer, `F8`/`F6`/`F7`/`F10`/`Esc` hotkeys, and speed persistence
 - [solver/src/overlay.rs](solver/src/overlay.rs) — Native Win32 per-pixel alpha gothic-void HUD & interactive Speed Slider
 - [solver/src/main.rs](solver/src/main.rs) — CLI, live loop, verification, and preview modes
 - [tools/](tools/) — Offline PE/memory inspection scripts for re-verifying RVAs after future Steam updates

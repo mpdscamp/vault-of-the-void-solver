@@ -9,6 +9,7 @@ mod engine;
 mod gamedata;
 mod mem;
 mod overlay;
+mod prefight;
 mod rng;
 
 use crate::autoplay::{
@@ -18,8 +19,10 @@ use crate::engine::{sample_battle_state, solve_fight, FightPlan};
 use crate::gamedata::{GameDb, DEFAULT_GAME_DIR};
 use crate::mem::{find_votv_pid, LiveBattleState, VotvReader};
 use crate::overlay::{
-    find_game_client_rect, render_preview_bmp, LiveOverlay, OverlayAutoplayInfo, Rect,
+    find_game_client_rect, render_prefight_preview_bmp, render_preview_bmp, LiveOverlay,
+    OverlayAutoplayInfo, Rect,
 };
+use crate::prefight::{optimize_prefight, sample_prefight_state, PrefightPlan};
 use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::hash::{Hash, Hasher};
@@ -46,6 +49,7 @@ struct CliArgs {
     speed: Option<f32>,
     preview_path: Option<PathBuf>,
     preview_multiturn: bool,
+    preview_prefight: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -62,6 +66,7 @@ fn parse_args() -> CliArgs {
         speed: None,
         preview_path: None,
         preview_multiturn: false,
+        preview_prefight: false,
     };
     let mut it = env::args().skip(1);
     while let Some(a) = it.next() {
@@ -88,6 +93,12 @@ fn parse_args() -> CliArgs {
                     args.preview_path = Some(PathBuf::from(p));
                 }
             }
+            "--preview-prefight" => {
+                args.preview_prefight = true;
+                if let Some(p) = it.next() {
+                    args.preview_path = Some(PathBuf::from(p));
+                }
+            }
             "--preview" => {
                 if let Some(p) = it.next() {
                     args.preview_path = Some(PathBuf::from(p));
@@ -100,7 +111,7 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 println!(
-                    "Vault of the Void — Clairvoyant Fight Solver & Autoplayer\n\
+                    "Vault of the Void — Clairvoyant Fight Solver, Pre-Fight Optimizer & Autoplayer\n\
                      Usage: votv_solver [OPTIONS]\n\
                        --launch                  Launch VaultoftheVoid.exe if not running\n\
                        --autoplay                Start with Battle Autoplayer enabled (default: OFF)\n\
@@ -108,16 +119,18 @@ fn parse_args() -> CliArgs {
                        --exit-with-game          Exit automatically when VaultoftheVoid.exe closes\n\
                        --hide-console            Detach console window (for Steam launch wrapper)\n\
                        --no-overlay              Console-only mode (no Win32 overlay)\n\
-                       --bench                   Run Turn-0 Lethal & Multi-Turn benchmarks\n\
+                       --bench                   Run Turn-0 Lethal, Multi-Turn & Pre-Fight benchmarks\n\
                        --verify                  Attach read-only to live game, verify WELL512a & globals, exit\n\
-                       --dump                    Dump live battle state & plan as JSON, exit\n\
+                       --dump                    Dump live battle/pre-fight state & plan as JSON, exit\n\
                        --preview <out.bmp>       Render gothic-void overlay preview BMP (Turn-0 Lethal)\n\
                        --preview-multiturn <out> Render preview BMP (Multi-Turn Clairvoyant)\n\
+                       --preview-prefight <out>  Render preview BMP (Pre-Fight Deck & Backpack Optimizer)\n\
                        --game-dir <path>         Override Vault of the Void install directory\n\
                      In-Game Controls:\n\
                        HUD Button / Speed Slider Click AUTO ON/OFF or drag the Speed Slider (0.25x-5.00x)\n\
                        F8                        Toggle Autoplayer ON/OFF\n\
                        F6 / F7                   Decrease / Increase Autoplayer speed\n\
+                       F10                       Toggle HUD Overlay Show/Hide live\n\
                        Esc or F9                 Emergency Stop Autoplayer immediately"
                 );
                 std::process::exit(0);
@@ -133,7 +146,19 @@ fn parse_args() -> CliArgs {
 fn state_fingerprint(st: &LiveBattleState) -> u64 {
     let mut h = DefaultHasher::new();
     st.in_battle.hash(&mut h);
+    st.in_prefight.hash(&mut h);
     st.room_name.hash(&mut h);
+    st.backpack.hash(&mut h);
+    st.loose_void_stones.hash(&mut h);
+    st.prefight_mob_name.hash(&mut h);
+    st.prefight_enemies.len().hash(&mut h);
+    for pe in &st.prefight_enemies {
+        pe.enemy_id.hash(&mut h);
+        pe.hp.hash(&mut h);
+        pe.ap.hash(&mut h);
+        pe.frenzy.hash(&mut h);
+        pe.passive.hash(&mut h);
+    }
     st.player_class.hash(&mut h);
     st.floor.hash(&mut h);
     st.is_elite.hash(&mut h);
@@ -377,6 +402,49 @@ fn print_plan(title: &str, st: &LiveBattleState, plan: &FightPlan) {
     println!("============================================================");
 }
 
+fn print_prefight_plan(title: &str, st: &LiveBattleState, pf: &PrefightPlan) {
+    println!("\n============================================================");
+    println!("{title}");
+    println!(
+        "  Room: {} | Matchup: {} | Deck: {}/20 | Backpack: {} | Loose Stones: {}",
+        st.room_name, pf.matchup_label, pf.deck_size, pf.backpack_size, pf.loose_stones_count
+    );
+    println!(
+        "  Solved in {:.2} ms | Projected 2T HP: {:.1} -> {:.1} | 2T Lethal: {:.0}% -> {:.0}%",
+        pf.compute_us as f64 / 1000.0,
+        pf.base_proj_hp,
+        pf.opt_proj_hp,
+        pf.base_lethal_pct,
+        pf.opt_lethal_pct
+    );
+    if !pf.danger_tags.is_empty() {
+        println!("  Matchup Alerts: {}", pf.danger_tags.join(" | "));
+    }
+    if pf.swaps.is_empty() {
+        println!("  Swaps: Current 20-card deck is already optimal.");
+    } else {
+        println!("  Recommended Backpack <-> Deck Swaps:");
+        for (i, sw) in pf.swaps.iter().enumerate() {
+            println!(
+                "    {}. {} -> {}  [{} | +{:.0} EV, {:+.1} HP]",
+                i + 1,
+                sw.out_name,
+                sw.in_name,
+                sw.reason,
+                sw.score_delta,
+                sw.hp_delta
+            );
+        }
+    }
+    if !pf.stone_recs.is_empty() {
+        println!("  Recommended Void Stone Sockets:");
+        for sr in &pf.stone_recs {
+            println!("    - {} -> {}  [{}]", sr.stone_name, sr.target_name, sr.reason);
+        }
+    }
+    println!("============================================================");
+}
+
 fn ensure_launched(game_dir: &Path) {
     if find_votv_pid().is_some() {
         return;
@@ -437,9 +505,34 @@ fn run_bench(db: &GameDb) {
     st_multi.potions.clear();
     let plan_multi = solve_fight(&st_multi, db);
     print_plan("BENCHMARK 2 — MULTI-TURN CLAIRVOYANT (THREAT BLOCK + TURN+1 LETHAL)", &st_multi, &plan_multi);
+
+    let st_pre = sample_prefight_state(db);
+    let pf_plan = optimize_prefight(&st_pre, db);
+    print_prefight_plan("BENCHMARK 3 — PRE-FIGHT DECK, BACKPACK & VOID STONE OPTIMIZER", &st_pre, &pf_plan);
 }
 
-fn run_preview(db: &GameDb, out_path: &Path, multiturn: bool, speed: f32) -> Result<(), String> {
+fn run_preview(db: &GameDb, out_path: &Path, multiturn: bool, prefight_mode: bool, speed: f32) -> Result<(), String> {
+    let sp = clamp_speed(speed);
+    let ap_info = OverlayAutoplayInfo {
+        enabled: !prefight_mode,
+        speed: sp,
+        status_text: if prefight_mode {
+            "AUTO OFF (F8)".to_string()
+        } else {
+            format!("AUTO ON ({:.2}x)", sp)
+        },
+    };
+    if prefight_mode {
+        let st = sample_prefight_state(db);
+        let pf = optimize_prefight(&st, db);
+        render_prefight_preview_bmp(&st, &pf, &ap_info, out_path)?;
+        println!(
+            "[votv_solver] Rendered 1920x1080 Pre-Fight Optimizer preview to {} ({:.2} ms solve)",
+            out_path.display(),
+            pf.compute_us as f64 / 1000.0
+        );
+        return Ok(());
+    }
     let mut st = sample_battle_state(db);
     if multiturn {
         st.enemies[0].hp = 55;
@@ -449,12 +542,6 @@ fn run_preview(db: &GameDb, out_path: &Path, multiturn: bool, speed: f32) -> Res
         st.potions.clear();
     }
     let plan = solve_fight(&st, db);
-    let sp = clamp_speed(speed);
-    let ap_info = OverlayAutoplayInfo {
-        enabled: true,
-        speed: sp,
-        status_text: format!("AUTO ON ({:.2}x)", sp),
-    };
     render_preview_bmp(&st, &plan, &ap_info, out_path)?;
     println!(
         "[votv_solver] Rendered 1920x1080 overlay preview to {} ({:.2} ms solve)",
@@ -492,17 +579,22 @@ fn run_verify(game_dir: &Path, db: &GameDb, launch: bool) -> Result<(), String> 
         &well.state[0..4]
     );
     println!(
-        "  Current Room: {} (in_battle={}) | Hand={} Deck={} Discard={} Enemies={}",
+        "  Current Room: {} (in_battle={}, in_prefight={}) | Hand={} Deck={} Backpack={} Stones={} Enemies={}",
         snap.room_name,
         snap.in_battle,
+        snap.in_prefight,
         snap.hand.len(),
         snap.deck.len(),
-        snap.discard.len(),
-        snap.enemies.len()
+        snap.backpack.len(),
+        snap.loose_void_stones.len(),
+        if snap.in_battle { snap.enemies.len() } else { snap.prefight_enemies.len() }
     );
     if snap.in_battle {
         let plan = solve_fight(&snap, db);
         print_plan("LIVE BATTLE SOLVE", &snap, &plan);
+    } else if snap.in_prefight && !snap.deck.is_empty() {
+        let pf = optimize_prefight(&snap, db);
+        print_prefight_plan("LIVE PRE-FIGHT OPTIMIZER", &snap, &pf);
     }
     Ok(())
 }
@@ -515,12 +607,18 @@ fn run_dump(game_dir: &Path, db: &GameDb) -> Result<(), String> {
     } else {
         None
     };
+    let prefight_plan = if snap.in_prefight && !snap.in_battle && !snap.deck.is_empty() {
+        Some(optimize_prefight(&snap, db))
+    } else {
+        None
+    };
     let payload = serde_json::json!({
         "pid": reader.pid,
         "base": format!("0x{:X}", reader.base),
         "var_names_count": reader.var_names.len(),
         "state": snap,
         "plan": plan,
+        "prefight_plan": prefight_plan,
     });
     let out = serde_json::to_string_pretty(&payload).map_err(|e| format!("json: {e}"))?;
     println!("{out}");
@@ -557,7 +655,7 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
         ap.speed
     );
     println!(
-        "[votv_solver] Hotkeys: F8 toggle ON/OFF | F6/F7 speed -/+ | Esc/F9 emergency stop | Or use the in-game Speed Slider."
+        "[votv_solver] Hotkeys: F8 Auto ON/OFF | F6/F7 speed -/+ | F10 Show/Hide HUD | Esc/F9 emergency stop."
     );
 
     let mut reader: Option<VotvReader> = None;
@@ -568,8 +666,10 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
     let mut last_rendered_fp: u64 = 0;
     let mut last_rect: Option<Rect> = None;
     let mut last_plan: Option<FightPlan> = None;
+    let mut last_prefight: Option<PrefightPlan> = None;
     let mut last_state: Option<LiveBattleState> = None;
     let mut last_printed_summary: String = String::new();
+    let mut last_hud_visible = ap.hud_visible;
     let mut was_in_battle = false;
     let mut last_ram_poll = Instant::now() - Duration::from_secs(1);
     let mut force_ram_poll = true;
@@ -580,18 +680,32 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
     );
 
     loop {
-        // 1. Poll global hotkeys (40 Hz) for instant F8 / F6 / F7 / Esc / F9 response
+        // 1. Poll global hotkeys (40 Hz) for instant F8 / F6 / F7 / F10 / Esc / F9 response
         if ap.poll_hotkeys() {
             if (ap.speed - saved_speed).abs() >= 0.005 {
                 save_speed_setting(ap.speed);
                 saved_speed = ap.speed;
             }
-            println!(
-                "[votv_solver] Autoplayer: {} ({:.2}x) — {}",
-                if ap.enabled { "ON" } else { "OFF" },
-                ap.speed,
-                ap.status_text
-            );
+            if ap.hud_visible != last_hud_visible {
+                last_hud_visible = ap.hud_visible;
+                if !ap.hud_visible {
+                    if let Some(ref mut ov) = overlay {
+                        ov.hide();
+                    }
+                    println!("[votv_solver] HUD hidden (press F10 to show)");
+                } else {
+                    last_rendered_fp = 0;
+                    force_ram_poll = true;
+                    println!("[votv_solver] HUD shown (press F10 to hide)");
+                }
+            } else {
+                println!(
+                    "[votv_solver] Autoplayer: {} ({:.2}x) — {}",
+                    if ap.enabled { "ON" } else { "OFF" },
+                    ap.speed,
+                    ap.status_text
+                );
+            }
         }
 
         // 2. Poll interactive HUD button + Speed Slider events (40 Hz smooth dragging)
@@ -681,6 +795,7 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                     lost_since = Some(Instant::now());
                     last_state = None;
                     last_plan = None;
+                    last_prefight = None;
                     last_fp = 0;
                     last_rendered_fp = 0;
                     last_rect = None;
@@ -725,8 +840,33 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                                 last_printed_summary = summary;
                             }
                             last_plan = Some(plan);
+                            last_prefight = None;
+                        } else if snap.in_prefight && !snap.deck.is_empty() {
+                            last_plan = None;
+                            let pf = optimize_prefight(&snap, db);
+                            let summary = format!(
+                                "PRE|{}|{}|{}|{}",
+                                snap.room_name,
+                                pf.matchup_label,
+                                pf.swaps
+                                    .iter()
+                                    .map(|s| format!("{}->{}", s.out_name, s.in_name))
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                pf.stone_recs
+                                    .iter()
+                                    .map(|s| format!("{}->{}", s.stone_name, s.target_name))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            );
+                            if summary != last_printed_summary {
+                                print_prefight_plan("LIVE PRE-FIGHT DECK OPTIMIZER", &snap, &pf);
+                                last_printed_summary = summary;
+                            }
+                            last_prefight = Some(pf);
                         } else {
                             last_plan = None;
+                            last_prefight = None;
                             if last_printed_summary != snap.room_name {
                                 println!("[votv_solver] Room: {} (standby)", snap.room_name);
                                 last_printed_summary = snap.room_name.clone();
@@ -762,7 +902,9 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                     );
 
                     if let Some(ref mut ov) = overlay {
-                        if fp != last_rendered_fp || rect != last_rect {
+                        if !ap.hud_visible {
+                            ov.hide();
+                        } else if fp != last_rendered_fp || rect != last_rect {
                             let status = if let Some(ref w) = r.build_warning {
                                 if r.rva_mismatch {
                                     format!("⚠ {w}")
@@ -782,6 +924,7 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                                 rect,
                                 last_state.as_ref(),
                                 last_plan.as_ref(),
+                                last_prefight.as_ref(),
                                 &status,
                                 &ap_info,
                             );
@@ -806,12 +949,14 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
             );
             if ap_key != last_ap_key {
                 if let Some(ref mut ov) = overlay {
-                    let ap_info = OverlayAutoplayInfo {
-                        enabled: ap.enabled,
-                        speed: ap.speed,
-                        status_text: ap.status_text.clone(),
-                    };
-                    ov.update_autoplay_bar(&ap_info);
+                    if ap.hud_visible {
+                        let ap_info = OverlayAutoplayInfo {
+                            enabled: ap.enabled,
+                            speed: ap.speed,
+                            status_text: ap.status_text.clone(),
+                        };
+                        ov.update_autoplay_bar(&ap_info);
+                    }
                 }
                 last_ap_key = ap_key;
             }
@@ -836,7 +981,13 @@ fn main() {
         return;
     }
     if let Some(ref out) = args.preview_path {
-        if let Err(e) = run_preview(&db, out, args.preview_multiturn, args.speed.unwrap_or(1.0)) {
+        if let Err(e) = run_preview(
+            &db,
+            out,
+            args.preview_multiturn,
+            args.preview_prefight,
+            args.speed.unwrap_or(1.0),
+        ) {
             eprintln!("[votv_solver] Preview error: {e}");
             std::process::exit(1);
         }

@@ -15,7 +15,7 @@ use crate::rng::Well512;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_HOOK_DEPTH: u8 = 10;
 const MAX_PET_SLOTS: usize = 5;
@@ -3961,7 +3961,7 @@ impl SimFight {
     }
 
     /// Socket `stone_id` onto an unstoned card code string (`NNN[u]` -> `NNN[u]{stone_id}`).
-    fn socket_void_stone_on_code(code: &str, stone_id: &str) -> Option<String> {
+    pub(crate) fn socket_void_stone_on_code(code: &str, stone_id: &str) -> Option<String> {
         let p = parse_card_code(code);
         if p.void_stone.is_some() || stone_id.is_empty() {
             return None;
@@ -6045,6 +6045,108 @@ pub fn solve_fight(st: &LiveBattleState, db: &GameDb) -> FightPlan {
             upcoming_draws,
         }
     }
+}
+
+/// Public helper to socket `stone_id` onto an unstoned card code (`NNN[u]` -> `NNN[u]{stone_id}`).
+pub fn socket_stone_code(code: &str, stone_id: &str) -> Option<String> {
+    SimFight::socket_void_stone_on_code(code, stone_id)
+}
+
+/// Fast 2-turn Common-Random-Numbers Monte-Carlo combat evaluation of a candidate Battle Deck
+/// against `enemies`, using the exact `SimFight` combat engine (all 5 classes, relics, spells,
+/// potions, void stones, zeals, enemy passives, and Instability modifiers).
+///
+/// Returns `(avg_combat_score, avg_hp_after_2_turns, lethal_2t_pct)`.
+pub fn evaluate_prefight_deck_mc(
+    base_state: &LiveBattleState,
+    deck_codes: &[String],
+    enemies: &[LiveEnemy],
+    db: &GameDb,
+    num_trials: usize,
+) -> (f64, f64, f64) {
+    if deck_codes.is_empty() || enemies.is_empty() || num_trials == 0 {
+        return (0.0, base_state.hp as f64, 0.0);
+    }
+
+    let mut template = base_state.clone();
+    template.in_battle = true;
+    template.battle_round = 1;
+    template.energy = template.max_energy.max(3);
+    template.threat = 0;
+    template.hand.clear();
+    template.discard.clear();
+    template.expel.clear();
+    template.enemies = enemies.to_vec();
+    template.deck = deck_codes.to_vec();
+
+    let mut total_score = 0.0;
+    let mut total_hp = 0.0;
+    let mut lethals = 0usize;
+    let initial_hp = template.hp.max(1);
+
+    for trial in 0..num_trials {
+        let seed = 0x51A7_9E3Du32.wrapping_add((trial as u32).wrapping_mul(0x9E37_79B9));
+        let mut rng = Well512::from_seed(seed);
+        let mut shuffled = deck_codes.to_vec();
+        rng.rig_and_shuffle(&mut shuffled, |code| {
+            let p = parse_card_code(code);
+            db.lookup_card(code).map(|(_, v)| v.rigged).unwrap_or(false)
+                || p.void_stone
+                    .as_ref()
+                    .and_then(|sid| db.void_stones.get(sid))
+                    .map(|s| s.rigged)
+                    .unwrap_or(false)
+        });
+
+        let mut sim = SimFight::from_live(&template, db);
+        sim.rng = rng;
+        sim.deck = shuffled;
+        sim.foreseen_deck = vec![false; sim.deck.len()];
+        sim.hand.clear();
+        let draw_n = sim.draw_per_turn.clamp(1, 10);
+        sim.draw_cards(draw_n, db);
+
+        let mut nodes = 0usize;
+        let dl1 = Instant::now() + Duration::from_micros(420);
+        let (lethal1, cand1) = search_turn(sim.clone(), db, 6, 4, initial_hp, dl1, &mut nodes);
+        if let Some(l1) = lethal1 {
+            total_score += l1.sim.score(initial_hp, db) + 35_000.0;
+            total_hp += l1.sim.hp as f64;
+            lethals += 1;
+            continue;
+        }
+        let mut t1_best = cand1.into_iter().next().map(|n| n.sim).unwrap_or(sim);
+        t1_best.end_turn_and_advance(db);
+        if t1_best.all_enemies_dead() {
+            total_score += t1_best.score(initial_hp, db) + 25_000.0;
+            total_hp += t1_best.hp as f64;
+            lethals += 1;
+            continue;
+        }
+        if t1_best.hp <= 0 {
+            total_score += t1_best.score(initial_hp, db);
+            continue;
+        }
+
+        let dl2 = Instant::now() + Duration::from_micros(320);
+        let (lethal2, cand2) = search_turn(t1_best.clone(), db, 5, 3, initial_hp, dl2, &mut nodes);
+        if let Some(l2) = lethal2 {
+            total_score += l2.sim.score(initial_hp, db) + 15_000.0;
+            total_hp += l2.sim.hp as f64;
+            lethals += 1;
+        } else {
+            let mut t2_best = cand2.into_iter().next().map(|n| n.sim).unwrap_or(t1_best);
+            t2_best.end_turn_and_advance(db);
+            total_score += t2_best.score(initial_hp, db);
+            total_hp += t2_best.hp.max(0) as f64;
+            if t2_best.all_enemies_dead() {
+                lethals += 1;
+            }
+        }
+    }
+
+    let n = num_trials as f64;
+    (total_score / n, total_hp / n, (lethals as f64) * 100.0 / n)
 }
 
 /// Build a realistic sample Vault of the Void fight (Hidden class vs Dark Acolyte + Throatcutter) for tests & `--bench`.

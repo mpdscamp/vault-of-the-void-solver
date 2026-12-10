@@ -80,6 +80,7 @@ const VK_F6: i32 = 0x75;
 const VK_F7: i32 = 0x76;
 const VK_F8: i32 = 0x77;
 const VK_F9: i32 = 0x78;
+const VK_F10: i32 = 0x79;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -118,6 +119,7 @@ extern "system" {
 #[derive(Debug, Clone)]
 pub struct AutoplayState {
     pub enabled: bool,
+    pub hud_visible: bool,
     pub speed: f32,
     pub status_text: String,
     pub last_action_at: Instant,
@@ -127,6 +129,7 @@ pub struct AutoplayState {
     prev_f6: bool,
     prev_f7: bool,
     prev_f8: bool,
+    prev_f10: bool,
     prev_stop: bool,
 }
 
@@ -135,6 +138,7 @@ impl AutoplayState {
         let clamped = clamp_speed(speed);
         Self {
             enabled,
+            hud_visible: true,
             speed: clamped,
             status_text: if enabled {
                 format!("AUTO ON ({:.2}x)", clamped)
@@ -147,6 +151,7 @@ impl AutoplayState {
             prev_f6: false,
             prev_f7: false,
             prev_f8: false,
+            prev_f10: false,
             prev_stop: false,
         }
     }
@@ -169,13 +174,14 @@ impl AutoplayState {
         }
     }
 
-    /// Poll global keyboard hotkeys (`F8` toggle, `F6`/`F7` speed -/+, `Esc`/`F9` emergency stop).
-    /// Returns `true` if `enabled` or `speed` changed (so overlay should redraw).
+    /// Poll global keyboard hotkeys (`F8` toggle, `F6`/`F7` speed -/+, `F10` HUD show/hide, `Esc`/`F9` emergency stop).
+    /// Returns `true` if `enabled`, `hud_visible`, or `speed` changed (so overlay should update).
     pub fn poll_hotkeys(&mut self) -> bool {
         let down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
         let f6 = down(VK_F6);
         let f7 = down(VK_F7);
         let f8 = down(VK_F8);
+        let f10 = down(VK_F10);
         let stop = down(VK_ESCAPE) || down(VK_F9);
         let mut changed = false;
 
@@ -201,10 +207,15 @@ impl AutoplayState {
             self.set_speed(self.speed + step);
             changed = true;
         }
+        if f10 && !self.prev_f10 {
+            self.hud_visible = !self.hud_visible;
+            changed = true;
+        }
 
         self.prev_f6 = f6;
         self.prev_f7 = f7;
         self.prev_f8 = f8;
+        self.prev_f10 = f10;
         self.prev_stop = stop;
         changed
     }
@@ -856,6 +867,7 @@ mod tests {
 
         let mut ap = AutoplayState::new(false, 2.5);
         assert!(!ap.enabled);
+        assert!(ap.hud_visible, "HUD must default to visible");
         assert!((ap.speed - 2.5).abs() < 1e-4);
         ap.set_enabled(true, None);
         assert!(ap.enabled);

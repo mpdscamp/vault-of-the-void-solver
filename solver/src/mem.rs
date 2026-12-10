@@ -225,6 +225,7 @@ pub struct LiveCardTile {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveBattleState {
     pub in_battle: bool,
+    pub in_prefight: bool,
     pub room_name: String,
     pub player_class: String,
     pub floor: i32,
@@ -288,7 +289,11 @@ pub struct LiveBattleState {
     pub pets_unravelled_this_round: i32,
     // Collections
     pub hand: Vec<LiveCard>,
-    pub deck: Vec<String>,     // exact ordered top-to-bottom draw pile!
+    pub deck: Vec<String>,     // exact ordered top-to-bottom draw pile (or 20-card Battle Deck in pre-fight)!
+    pub backpack: Vec<String>, // reserve cards in PLAYERRUN.backpack!
+    pub loose_void_stones: Vec<String>, // unsocketed Void Stones in PLAYERRUN.void_stones!
+    pub prefight_mob_name: String,
+    pub prefight_enemies: Vec<LiveEnemy>,
     pub discard: Vec<String>,
     pub expel: Vec<String>,
     pub enemies: Vec<LiveEnemy>,
@@ -852,9 +857,17 @@ impl VotvReader {
         let g_ptr = self.u64(self.base + RVA_GLOBAL_OBJ);
         let gvars = self.read_yyobj_vars(g_ptr);
         let insts = self.walk_active_instances();
-        let has_battle_obj = insts.iter().any(|(_, n, _, _, _)| {
-            n == "obj_battle_ini" || n == "obj_enemy" || n == "obj_card_battle"
-        });
+        let has_prefight_obj = room_name == "rm_prefight"
+            || room_name == "rm_deckmanager"
+            || room_name == "rm_thevault_preview"
+            || insts
+                .iter()
+                .any(|(_, n, _, _, _)| n == "obj_prefight_ini" || n == "obj_deckmanager_ini");
+        let has_battle_obj = !has_prefight_obj
+            && (room_name == "rm_battle"
+                || insts
+                    .iter()
+                    .any(|(_, n, _, _, _)| n == "obj_battle_ini" || n == "obj_card_battle"));
 
         let mut battle_vars = HashMap::new();
         for (ptr, name, _, _, _) in &insts {
@@ -881,6 +894,7 @@ impl VotvReader {
 
         let mut st = LiveBattleState {
             in_battle: has_battle_obj,
+            in_prefight: has_prefight_obj,
             room_name,
             player_class: "hidden".to_string(),
             floor: 1,
@@ -902,7 +916,7 @@ impl VotvReader {
             ..Default::default()
         };
 
-        if !has_battle_obj {
+        if !has_battle_obj && !has_prefight_obj {
             return st;
         }
 
@@ -1343,8 +1357,19 @@ impl VotvReader {
             }
         }
 
-        // Exact ordered Deck, Discard, Expel piles
+        // Exact ordered Deck, Backpack, Loose Void Stones, Discard, Expel piles
         st.deck = self.read_card_list(battle_vars.get("deck").or_else(|| pr_vars.get("deck")));
+        st.backpack = self.read_card_list(pr_vars.get("backpack"));
+        if let Some(GmVal::Array(vsp)) = pr_vars.get("void_stones") {
+            st.loose_void_stones = self
+                .read_array(*vsp, 64)
+                .into_iter()
+                .filter_map(|v| match v {
+                    GmVal::Str(s) if !s.is_empty() && s != "0" && s != "none" => Some(s),
+                    other => other.as_i32().filter(|&i| i > 0).map(|i| i.to_string()),
+                })
+                .collect();
+        }
         st.discard = self.read_card_list(battle_vars.get("discard").or_else(|| pr_vars.get("discard")));
         st.expel = self.read_card_list(battle_vars.get("expel").or_else(|| pr_vars.get("expel")));
 
@@ -1823,6 +1848,95 @@ impl VotvReader {
                             y: *y,
                         });
                     }
+                }
+            }
+        }
+
+        // 5. On Pre-Fight / Deck Manager screens (`in_prefight`), populate `prefight_enemies` & `prefight_mob_name`
+        // from live preview `obj_enemy` instances (rm_prefight) OR `ROOM.data.details.mob` -> `MOBGROUPS` (rm_deckmanager)!
+        if has_prefight_obj {
+            if !st.enemies.is_empty() {
+                st.prefight_enemies = std::mem::take(&mut st.enemies);
+            }
+            let room_details = match room_data_vars.get("details") {
+                Some(GmVal::Struct(dp)) => self.read_yyobj_vars(*dp),
+                _ => HashMap::new(),
+            };
+            let mob_key_opt = room_details
+                .get("mob")
+                .and_then(|v| match v {
+                    GmVal::Str(s) if !s.is_empty() => Some(s.clone()),
+                    other => other.as_i32().map(|i| i.to_string()),
+                });
+            if let (Some(mob_key), Some(GmVal::DsMap(mg_map_id))) =
+                (mob_key_opt, gvars.get("MOBGROUPS"))
+            {
+                let mg_map = self.read_ds_map(*mg_map_id, 512);
+                if let Some(GmVal::Struct(mgs)) = mg_map.get(&mob_key) {
+                    let mgv = self.read_yyobj_vars(*mgs);
+                    if let Some(mname) = mgv.get("name").and_then(|v| v.as_str()) {
+                        st.prefight_mob_name = mname.to_string();
+                    }
+                    if st.prefight_enemies.is_empty() {
+                        if let Some(GmVal::Array(mp)) = mgv.get("monsters") {
+                            let floor_scale = 1.0 + 0.12 * (st.floor.saturating_sub(1) as f64);
+                            for (idx, mv) in self.read_array(*mp, 8).into_iter().enumerate() {
+                                if let Some(eid) = mv.as_str() {
+                                    if let Some(def) = db.enemies.get(eid) {
+                                        let hp = ((def.base_hp as f64) * floor_scale).ceil() as i32;
+                                        let pval = db
+                                            .enemy_abilities
+                                            .get(&def.passive)
+                                            .map(|ab| ab.value_for_tier(st.floor.saturating_sub(1) as usize))
+                                            .unwrap_or(0);
+                                        st.prefight_enemies.push(LiveEnemy {
+                                            inst_id: idx as i32,
+                                            enemy_id: def.id.clone(),
+                                            name: def.id.clone(),
+                                            hp,
+                                            max_hp: hp,
+                                            ap: def.ap,
+                                            frenzy: def.frenzy.max(1),
+                                            minion: def.enemy_type == "minion",
+                                            blessed_shield: if def.passive == "blessed_plating" { 1 } else { 0 },
+                                            shackled_ready: def.passive == "shackled",
+                                            passive: def.passive.clone(),
+                                            passive_val: pval,
+                                            intent_type: "attack".to_string(),
+                                            intent_dmg: def.ap * def.frenzy.max(1),
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if st.prefight_mob_name.is_empty() && !st.prefight_enemies.is_empty() {
+                st.prefight_mob_name = st
+                    .prefight_enemies
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+            }
+            // In pre-fight / deck manager, make sure `belt_potion` is visible for simulation even without `obj_button_potion`
+            if st.potions.is_empty() {
+                let belt_potion = get_str(&["potion_belt"], "");
+                if !belt_potion.is_empty() && belt_potion != "none" && belt_potion != "0" {
+                    let pname = db
+                        .potions
+                        .get(&belt_potion)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| belt_potion.clone());
+                    st.potions.push(LivePotion {
+                        id: belt_potion,
+                        name: pname,
+                        ready: true,
+                        x: 160.0,
+                        y: 260.0,
+                    });
                 }
             }
         }
