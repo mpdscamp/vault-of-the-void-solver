@@ -1,0 +1,22 @@
+# Rust build artifacts
+solver/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime settings & previews
+solver_settings.json
+**/solver_settings.json
+*.bmp
+*.png
+
+# Python cache & live dumps in tools/
+tools/__pycache__/
+**/__pycache__/
+*.pyc
+tools/live_battle_dump.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
