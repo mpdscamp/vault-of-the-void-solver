@@ -227,8 +227,8 @@ fn state_fingerprint(st: &LiveBattleState) -> u64 {
         c.inert_active.hash(&mut h);
         c.unplayable.hash(&mut h);
         c.hand_selected.hash(&mut h);
-        (c.x.round() as i32).hash(&mut h);
-        (c.y.round() as i32).hash(&mut h);
+        ((c.x.round() as i32) / 8).hash(&mut h);
+        ((c.y.round() as i32) / 8).hash(&mut h);
     }
     st.deck.hash(&mut h);
     st.discard.hash(&mut h);
@@ -309,8 +309,10 @@ fn state_fingerprint(st: &LiveBattleState) -> u64 {
         z.threshold.hash(&mut h);
         z.triggered.hash(&mut h);
     }
-    st.well_index.hash(&mut h);
-    st.well_state.hash(&mut h);
+    if st.in_battle {
+        st.well_index.hash(&mut h);
+        st.well_state.hash(&mut h);
+    }
     (st.screen_w.round() as i32).hash(&mut h);
     (st.screen_h.round() as i32).hash(&mut h);
     st.game_state_type.hash(&mut h);

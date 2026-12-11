@@ -15,7 +15,7 @@ use std::path::Path;
 use std::ptr;
 
 /// Snapshot of Autoplayer state displayed on the HUD & synchronized with the interactive Speed Slider.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OverlayAutoplayInfo {
     pub enabled: bool,
     pub speed: f32,
@@ -1984,6 +1984,7 @@ impl LiveOverlay {
         }
 
         // Compact interactive Autoplayer Toggle + Speed Slider bar: clickable WITHOUT `WS_EX_TRANSPARENT`,
+        // owned by `hwnd` (so Win32 DWM guarantees `ctrl_hwnd` ALWAYS stays strictly above `hwnd` with zero blink!),
         // and non-activating (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`) so game never loses focus!
         let (cx, cy, cw, ch) = hud_ctrl_strip_rect(sw);
         let ctrl_ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
@@ -1997,7 +1998,7 @@ impl LiveOverlay {
                 cy,
                 cw,
                 ch,
-                ptr::null_mut(),
+                hwnd,
                 ptr::null_mut(),
                 hinst,
                 ptr::null_mut(),
@@ -2084,7 +2085,7 @@ impl LiveOverlay {
                 "AUTO OFF (F8)".to_string()
             };
             if self.visible {
-                self.present_ctrl_strip();
+                self.present_ctrl_strip(false);
             }
             Some((enabled, speed, dragging))
         } else {
@@ -2093,26 +2094,32 @@ impl LiveOverlay {
     }
 
     pub fn hide(&mut self) {
-        self.visible = false;
-        if !self.hwnd.is_null() {
-            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        if !self.visible {
+            return;
         }
+        self.visible = false;
         if !self.ctrl_hwnd.is_null() {
             unsafe { ShowWindow(self.ctrl_hwnd, SW_HIDE) };
+        }
+        if !self.hwnd.is_null() {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
         self.pump_messages();
     }
 
     /// Lightweight refresh of ONLY the compact Autoplayer Toggle + Speed Slider strip
-    /// (avoids re-rasterizing the full fullscreen HUD canvas on hotkey/status changes).
+    /// (avoids re-rasterizing the full fullscreen HUD canvas or churning Z-order on status changes).
     pub fn update_autoplay_bar(&mut self, autoplay: &OverlayAutoplayInfo) {
+        if self.last_ap == *autoplay {
+            return;
+        }
         self.last_ap = autoplay.clone();
         if self.visible {
-            self.present_ctrl_strip();
+            self.present_ctrl_strip(false);
         }
     }
 
-    fn present_ctrl_strip(&mut self) {
+    fn present_ctrl_strip(&mut self, reposition: bool) {
         let cw = (self.ctrl_rect.right - self.ctrl_rect.left).max(200);
         let ch = (self.ctrl_rect.bottom - self.ctrl_rect.top).max(CTRL_BAR_H);
         if cw != self.ctrl_canvas.w || ch != self.ctrl_canvas.h {
@@ -2156,15 +2163,17 @@ impl LiveOverlay {
                 ULW_ALPHA,
             );
             ReleaseDC(ptr::null_mut(), screen_dc);
-            SetWindowPos(
-                self.ctrl_hwnd,
-                HWND_TOPMOST as *mut c_void,
-                self.ctrl_rect.left,
-                self.ctrl_rect.top,
-                self.ctrl_canvas.w,
-                self.ctrl_canvas.h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            if reposition {
+                SetWindowPos(
+                    self.ctrl_hwnd,
+                    HWND_TOPMOST as *mut c_void,
+                    self.ctrl_rect.left,
+                    self.ctrl_rect.top,
+                    self.ctrl_canvas.w,
+                    self.ctrl_canvas.h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
     }
 
@@ -2182,6 +2191,10 @@ impl LiveOverlay {
             self.hide();
             return;
         };
+        let was_visible = self.visible;
+        let rect_changed = !was_visible || self.rect != r;
+        let ap_changed = !was_visible || self.last_ap != *autoplay;
+
         let rw = (r.right - r.left).max(400);
         let rh = (r.bottom - r.top).max(300);
         if rw != self.canvas.w || rh != self.canvas.h {
@@ -2218,25 +2231,31 @@ impl LiveOverlay {
                 ULW_ALPHA,
             );
             ReleaseDC(ptr::null_mut(), screen_dc);
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST as *mut c_void,
-                self.rect.left,
-                self.rect.top,
-                self.canvas.w,
-                self.canvas.h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            if rect_changed {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST as *mut c_void,
+                    self.rect.left,
+                    self.rect.top,
+                    self.canvas.w,
+                    self.canvas.h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
 
         let (cx, cy, cw, ch) = hud_ctrl_strip_rect(self.canvas.w);
-        self.ctrl_rect = Rect {
+        let new_ctrl_rect = Rect {
             left: self.rect.left + cx,
             top: self.rect.top + cy,
             right: self.rect.left + cx + cw,
             bottom: self.rect.top + cy + ch,
         };
-        self.present_ctrl_strip();
+        let ctrl_rect_changed = !was_visible || self.ctrl_rect != new_ctrl_rect;
+        self.ctrl_rect = new_ctrl_rect;
+        if ctrl_rect_changed || ap_changed {
+            self.present_ctrl_strip(ctrl_rect_changed);
+        }
         self.pump_messages();
     }
 }
