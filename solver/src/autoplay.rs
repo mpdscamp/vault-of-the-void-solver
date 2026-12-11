@@ -21,8 +21,11 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static LAST_SENDINPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSettings {
@@ -382,16 +385,23 @@ pub fn drag_steps(speed: f32) -> usize {
     (14.0 / s.sqrt()).round().clamp(5.0, 24.0) as usize
 }
 
+/// Hover dwell after moving cursor onto a card/button so GameMaker's `Step_0` sets `hover = true`
+/// before `LEFTDOWN` fires (at least 38ms = 2+ frames at 60 FPS).
+pub fn hover_dwell_ms(speed: f32) -> u64 {
+    let s = clamp_speed(speed);
+    (60.0 / s.sqrt()).round().clamp(38.0, 100.0) as u64
+}
+
 /// LMB hold duration for a standard click.
 pub fn click_hold_ms(speed: f32) -> u64 {
     let s = clamp_speed(speed);
-    (45.0 / s.sqrt()).round().clamp(24.0, 90.0) as u64
+    (48.0 / s.sqrt()).round().clamp(28.0, 90.0) as u64
 }
 
 /// Pause at the drop target before releasing LMB so GameMaker's card physics & target lock catch up.
 pub fn drop_settle_ms(speed: f32) -> u64 {
     let s = clamp_speed(speed);
-    (80.0 / s.sqrt()).round().clamp(35.0, 160.0) as u64
+    (90.0 / s.sqrt()).round().clamp(45.0, 160.0) as u64
 }
 
 /// Map a normalized slider value `t` in `[0.0, 1.0]` to speed in `[0.25, 5.0]` (logarithmic feel so
@@ -439,8 +449,9 @@ fn send_mouse_ex(dx: i32, dy: i32, mouse_data: u32, flags: u32) {
             },
         },
     };
-    unsafe {
-        SendInput(1, &inp, size_of::<WinInput>() as i32);
+    let sent = unsafe { SendInput(1, &inp, size_of::<WinInput>() as i32) };
+    if sent == 0 {
+        LAST_SENDINPUT_BLOCKED.store(true, Ordering::Relaxed);
     }
 }
 
@@ -497,7 +508,7 @@ fn interruptible_sleep(ms: u64) -> bool {
 
 fn click_at(x: i32, y: i32, hold_ms: u64) -> bool {
     move_mouse_abs(x, y);
-    if !interruptible_sleep(20) {
+    if !interruptible_sleep(42) {
         return false;
     }
     send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
@@ -506,9 +517,16 @@ fn click_at(x: i32, y: i32, hold_ms: u64) -> bool {
     ok
 }
 
+fn right_click_cancel() -> bool {
+    send_mouse(0, 0, MOUSEEVENTF_RIGHTDOWN);
+    let ok = interruptible_sleep(35);
+    send_mouse(0, 0, MOUSEEVENTF_RIGHTUP);
+    ok
+}
+
 fn right_hold_at(x: i32, y: i32, hold_ms: u64) -> bool {
     move_mouse_abs(x, y);
-    if !interruptible_sleep(25) {
+    if !interruptible_sleep(45) {
         return false;
     }
     send_mouse(0, 0, MOUSEEVENTF_RIGHTDOWN);
@@ -518,13 +536,14 @@ fn right_hold_at(x: i32, y: i32, hold_ms: u64) -> bool {
 }
 
 fn drag_smooth(x0: i32, y0: i32, x1: i32, y1: i32, speed: f32) -> bool {
+    let dwell = hover_dwell_ms(speed);
     let hold = click_hold_ms(speed);
     let dur = drag_duration_ms(speed);
     let steps = drag_steps(speed);
     let settle = drop_settle_ms(speed);
 
     move_mouse_abs(x0, y0);
-    if !interruptible_sleep(22) {
+    if !interruptible_sleep(dwell) {
         return false;
     }
     send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
@@ -550,6 +569,77 @@ fn drag_smooth(x0: i32, y0: i32, x1: i32, y1: i32, speed: f32) -> bool {
     let ok = interruptible_sleep(settle);
     send_mouse(0, 0, MOUSEEVENTF_LEFTUP);
     ok
+}
+
+/// Native Click-To-Play gesture when `PLAYERDATA.user_settings.click_to_play == true`.
+/// In Vault of the Void, `grab_card_start` initializes `click_to_play_timer = 0.5s` (`500 ms`);
+/// releasing LMB within 0.5s keeps the card grabbed (`click_to_play_timer = 0`), and a second click
+/// at `(x1, y1)` immediately invokes `grab_card_release()` at any speed (`0.25x`..`5.0x`)!
+fn click_to_play_card(x0: i32, y0: i32, x1: i32, y1: i32, speed: f32) -> bool {
+    let dwell = hover_dwell_ms(speed);
+    let hold = click_hold_ms(speed);
+    let dur = (drag_duration_ms(speed) * 3 / 4).max(40);
+    let steps = (drag_steps(speed) / 2).max(4);
+    let settle = drop_settle_ms(speed);
+
+    // 1. Hover & click card to pick it up (`grabbing = true`, `click_to_play_timer = 0` on release)
+    move_mouse_abs(x0, y0);
+    if !interruptible_sleep(dwell) {
+        return false;
+    }
+    send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
+    if !interruptible_sleep(hold) {
+        send_mouse(0, 0, MOUSEEVENTF_LEFTUP);
+        return false;
+    }
+    send_mouse(0, 0, MOUSEEVENTF_LEFTUP);
+    if !interruptible_sleep(32) {
+        return false;
+    }
+
+    // 2. Glide smoothly to target so `grab_check_target_enemy` updates target lock cleanly
+    let step_ms = (dur / (steps as u64).max(1)).max(5);
+    for i in 1..=steps {
+        let u = (i as f32) / (steps as f32);
+        let t = 1.0 - (1.0 - u).powi(3);
+        let cx = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
+        let cy = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
+        move_mouse_abs(cx, cy);
+        if !interruptible_sleep(step_ms) {
+            return false;
+        }
+    }
+
+    // 3. Settle on target, then click to play (`grab_card_release()`)
+    if !interruptible_sleep(settle) {
+        return false;
+    }
+    send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
+    let ok = interruptible_sleep(hold);
+    send_mouse(0, 0, MOUSEEVENTF_LEFTUP);
+    ok
+}
+
+/// Compute safe drop GUI coordinates for playing a card:
+/// - Ensures `y <= 0.72 * screen_h` (strictly above `0.75 * H` cancel line)
+/// - Ensures `x <= 0.785 * screen_w` when `purge_zone` is enabled (strictly outside `in_purge_zone` `[0.80*W, W]`)
+///   so targeting a rightmost enemy never accidentally purges the card!
+pub fn compute_play_drop_gui(
+    st: &LiveBattleState,
+    target_enemy: Option<usize>,
+    fallback_dst: Option<[f32; 2]>,
+) -> [f32; 2] {
+    let sw = st.screen_w.max(1280.0);
+    let sh = st.screen_h.max(720.0);
+    let [mut gx, mut gy] = target_enemy
+        .and_then(|ei| st.enemies.get(ei).map(|e| [e.x, e.y]))
+        .or(fallback_dst)
+        .unwrap_or([sw * 0.48, sh * 0.45]);
+    if st.setting_purge_zone {
+        gx = gx.min(sw * 0.785);
+    }
+    gy = gy.clamp(sh * 0.12, sh * 0.72);
+    [gx.clamp(32.0, sw - 32.0), gy]
 }
 
 /// Pure decision for interactive mid-battle prompts (unit-testable without sending OS input).
@@ -732,6 +822,23 @@ pub fn execute_next_step(
         return false;
     }
 
+    // If a card is somehow stuck grabbed on the cursor (e.g. user clicked a card or previous gesture interrupted),
+    // send a clean Right-Click (`grab_card_cancel`) first so it returns to hand cleanly!
+    if st.has_card_grabbing {
+        LAST_SENDINPUT_BLOCKED.store(false, Ordering::Relaxed);
+        ap.status_text = "AUTO: Cancel stuck grab".to_string();
+        let ok = right_click_cancel();
+        ap.last_action_at = Instant::now();
+        if LAST_SENDINPUT_BLOCKED.load(Ordering::Relaxed) {
+            ap.set_enabled(false, Some("Run as Admin (UIPI blocked)"));
+            return false;
+        }
+        if !ok {
+            ap.set_enabled(false, Some("STOPPED (Esc/F9)"));
+        }
+        return true;
+    }
+
     let Some(step) = plan.steps.first() else {
         return false;
     };
@@ -748,8 +855,13 @@ pub fn execute_next_step(
         ap.same_fp_retries = 0;
     }
 
+    LAST_SENDINPUT_BLOCKED.store(false, Ordering::Relaxed);
     let ok = perform_step(reader, st, step, rect, ap, db);
     ap.last_action_at = Instant::now();
+    if LAST_SENDINPUT_BLOCKED.load(Ordering::Relaxed) {
+        ap.set_enabled(false, Some("Run as Admin (UIPI blocked)"));
+        return false;
+    }
     if !ok {
         ap.set_enabled(false, Some("STOPPED (Esc/F9)"));
     }
@@ -776,15 +888,16 @@ fn perform_step(
                 .map(|c| [c.x, c.y])
                 .or(step.src_xy);
             let Some([gx0, gy0]) = src_gui else { return true };
-            // Untargeted/AOE cards drop in center battlefield (`y < 0.75*H`, `x < 0.80*W`)
-            let [gx1, gy1] = target_enemy
-                .and_then(|ei| st.enemies.get(ei).map(|e| [e.x, e.y]))
-                .or(step.dst_xy)
-                .unwrap_or([st.screen_w * 0.48, st.screen_h * 0.45]);
+            // Safe drop target: strictly above `0.75*H` and outside `in_purge_zone` (`[0.80*W, W]`)!
+            let [gx1, gy1] = compute_play_drop_gui(st, *target_enemy, step.dst_xy);
             let (x0, y0) = gui_to_screen(gx0, gy0, st.screen_w, st.screen_h, rect);
             let (x1, y1) = gui_to_screen(gx1, gy1, st.screen_w, st.screen_h, rect);
             ap.status_text = format!("AUTO: Play {card_name}");
-            drag_smooth(x0, y0, x1, y1, speed)
+            if st.setting_click_to_play {
+                click_to_play_card(x0, y0, x1, y1, speed)
+            } else {
+                drag_smooth(x0, y0, x1, y1, speed)
+            }
         }
 
         StepKind::PurgeCard { hand_idx, card_name } => {
@@ -799,10 +912,14 @@ fn perform_step(
             if st.setting_purge_zone {
                 // Binary-verified `in_purge_zone`: x in [0.8*W, W], y in [0, 0.75*H]
                 let (x1, y1) = gui_to_screen(st.screen_w * 0.90, st.screen_h * 0.45, st.screen_w, st.screen_h, rect);
-                drag_smooth(x0, y0, x1, y1, speed)
+                if st.setting_click_to_play {
+                    click_to_play_card(x0, y0, x1, y1, speed)
+                } else {
+                    drag_smooth(x0, y0, x1, y1, speed)
+                }
             } else {
                 // Purge Zone disabled in settings: hold Right-Click on the card until it purges!
-                right_hold_at(x0, y0, 520)
+                right_hold_at(x0, y0, 560)
             }
         }
 
@@ -1228,7 +1345,31 @@ mod tests {
         // Safe minimums so GameMaker never drops input frames at 5.0x turbo!
         assert!(step_delay_ms(5.0) >= 55);
         assert!(drag_duration_ms(5.0) >= 45);
-        assert!(click_hold_ms(5.0) >= 24);
+        assert!(click_hold_ms(5.0) >= 28);
+        assert!(hover_dwell_ms(5.0) >= 38);
+        assert!(hover_dwell_ms(0.25) > hover_dwell_ms(5.0));
+    }
+
+    #[test]
+    fn compute_play_drop_gui_clamps_rightmost_enemy_outside_purge_zone() {
+        use crate::mem::LiveEnemy;
+        let mut st = LiveBattleState {
+            screen_w: 1920.0,
+            screen_h: 1080.0,
+            setting_purge_zone: true,
+            enemies: vec![
+                LiveEnemy { x: 1620.0, y: 500.0, ..Default::default() }, // inside x >= 0.80*1920 (1536) purge zone!
+            ],
+            ..Default::default()
+        };
+        let [gx, gy] = compute_play_drop_gui(&st, Some(0), None);
+        assert!(gx < 1920.0 * 0.80, "drop x={gx} must stay strictly left of purge zone (1536)");
+        assert!(gy < 1080.0 * 0.75, "drop y={gy} must stay strictly above 0.75*H play line");
+
+        // When purge zone is disabled, targeting rightmost enemy does not need x clamp
+        st.setting_purge_zone = false;
+        let [gx2, _] = compute_play_drop_gui(&st, Some(0), None);
+        assert!((gx2 - 1620.0).abs() < 1.0);
     }
 
     #[test]

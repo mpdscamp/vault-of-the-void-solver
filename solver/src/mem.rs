@@ -330,6 +330,8 @@ pub struct LiveBattleState {
     pub ui_disabled: bool,
     pub setting_purge_zone: bool,
     pub setting_hold_end_turn: bool,
+    pub setting_click_to_play: bool,
+    pub has_card_grabbing: bool,
     pub end_turn_xy: Option<[f32; 2]>,
     pub end_turn_disabled: bool,
     pub pet_action_buttons: Vec<LivePetActionBtn>,
@@ -961,8 +963,12 @@ impl VotvReader {
             .and_then(|v| v.as_i32())
             .unwrap_or(0);
         st.ui_disabled = disabled_layer > 0;
+        st.has_card_grabbing = battle_vars
+            .get("card_grabbing")
+            .and_then(|v| v.as_i32())
+            .is_some_and(|id| id > 0);
 
-        // Read `PLAYERDATA.user_settings.{purge_zone, hold_end_turn}` for exact input compatibility
+        // Read `PLAYERDATA.user_settings.{purge_zone, hold_end_turn, click_to_play}` for exact input compatibility
         if let Some(GmVal::Struct(pd_ptr)) = gvars.get("PLAYERDATA") {
             let pd_vars = self.read_yyobj_vars(*pd_ptr);
             if let Some(GmVal::Struct(us_ptr)) = pd_vars.get("user_settings") {
@@ -972,6 +978,9 @@ impl VotvReader {
                 }
                 if let Some(het) = us_vars.get("hold_end_turn").and_then(|v| v.as_bool()) {
                     st.setting_hold_end_turn = het;
+                }
+                if let Some(ctp) = us_vars.get("click_to_play").and_then(|v| v.as_bool()) {
+                    st.setting_click_to_play = ctp;
                 }
             }
         }
@@ -1391,11 +1400,25 @@ impl VotvReader {
         st.expel = self.read_card_list(battle_vars.get("expel").or_else(|| pr_vars.get("expel")));
 
         // 2. Live Hand cards (and any board pets not already in `player.pets`) from `obj_card_battle` instances
+        // Track exact `obj_battle_ini.hand` instance IDs so tooltips / played / mid-animation cards are never included!
+        let mut live_hand_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        if let Some(GmVal::Array(hp)) = battle_vars.get("hand") {
+            for item in self.read_array(*hp, 32) {
+                if let Some(iid) = item.as_i32() {
+                    if iid > 0 {
+                        live_hand_ids.insert(iid);
+                    }
+                }
+            }
+        }
         for (ptr, name, id, x, y) in &insts {
             if name != "obj_card_battle" {
                 continue;
             }
             let iv = self.read_yyobj_vars(*ptr);
+            if iv.get("is_tooltip_card").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
             let Some(mut code) = iv
                 .get("card_number")
                 .or_else(|| iv.get("number"))
@@ -1429,6 +1452,18 @@ impl VotvReader {
                 }
                 continue;
             }
+            // Skip played/purged cards & cards no longer in `obj_battle_ini.hand`!
+            if iv.get("played").and_then(|v| v.as_bool()).unwrap_or(false)
+                || iv.get("purged").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                continue;
+            }
+            if !live_hand_ids.is_empty() && !live_hand_ids.contains(id) {
+                continue;
+            }
+            if let Some(ctp) = iv.get("click_to_play").and_then(|v| v.as_bool()) {
+                st.setting_click_to_play = ctp;
+            }
             if let Some(cs) = iv.get("state").and_then(|v| v.as_str()) {
                 let cl = cs.to_lowercase();
                 if !cl.is_empty() && !cl.contains("hand") && !cl.contains("idle") && !cl.contains("select") && !cl.contains("hover") {
@@ -1455,7 +1490,32 @@ impl VotvReader {
                 }
             }
             let cname = db.card_name(&code);
-            let energy_ov = iv.get("card_energy").or_else(|| iv.get("energy")).and_then(|v| v.as_i32());
+            // Prefer live `card_energy_current` (includes Zen -1, Hex +1, Foreseen, random energy, artifacts!)
+            let energy_ov = iv
+                .get("card_energy_current")
+                .or_else(|| iv.get("card_energy"))
+                .or_else(|| iv.get("energy"))
+                .and_then(|v| v.as_i32());
+            // Use `obj_card_battle.boundry` `[x1, y1, x2, y2]` center when valid so hover/click lands dead-center
+            // inside the exact `point_in_rectangle` hitbox checked by `obj_card_battle_Step_0`!
+            let (mut card_x, mut card_y) = (*x, *y);
+            if let Some(GmVal::Array(bp)) = iv.get("boundry") {
+                let bvals = self.read_array(*bp, 4);
+                if bvals.len() >= 4 {
+                    if let (Some(bx1), Some(by1), Some(bx2), Some(by2)) = (
+                        bvals[0].as_f64(),
+                        bvals[1].as_f64(),
+                        bvals[2].as_f64(),
+                        bvals[3].as_f64(),
+                    ) {
+                        if bx2 > bx1 + 10.0 && by2 > by1 + 10.0 {
+                            card_x = (((bx1 + bx2) * 0.5) as f32).clamp(24.0, st.screen_w - 24.0);
+                            let vis_y2 = (by2 as f32).min(st.screen_h - 12.0);
+                            card_y = (((by1 as f32) + vis_y2) * 0.5).clamp(24.0, st.screen_h - 24.0);
+                        }
+                    }
+                }
+            }
             let stored_value = iv.get("stored_value").and_then(|v| v.as_i32()).unwrap_or(0);
             let pet_ap_buff = iv.get("pet_ap_buff").and_then(|v| v.as_i32()).unwrap_or(0);
             // Verified YYC field names: `is_foreseen`, `is_volatile`, `is_inert_active`, `is_unplayable`, `card_stack_count`
@@ -1505,8 +1565,8 @@ impl VotvReader {
                     expel,
                     inert_active,
                     hand_selected,
-                    x: *x,
-                    y: *y,
+                    x: card_x,
+                    y: card_y,
                     inst_id: *id,
                 });
             }

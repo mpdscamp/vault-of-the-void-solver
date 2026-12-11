@@ -20,8 +20,8 @@ use crate::engine::{sample_battle_state, solve_fight, FightPlan};
 use crate::gamedata::{GameDb, DEFAULT_GAME_DIR};
 use crate::mem::{find_votv_pid, LiveBattleState, VotvReader};
 use crate::overlay::{
-    find_game_client_rect, render_prefight_preview_bmp, render_preview_bmp, LiveOverlay,
-    OverlayAutoplayInfo, Rect,
+    enable_dpi_awareness, find_game_client_rect, render_prefight_preview_bmp, render_preview_bmp,
+    LiveOverlay, OverlayAutoplayInfo, Rect,
 };
 use crate::prefight::{optimize_prefight, sample_prefight_state, PrefightPlan};
 use std::collections::hash_map::DefaultHasher;
@@ -321,6 +321,8 @@ fn state_fingerprint(st: &LiveBattleState) -> u64 {
     st.ui_disabled.hash(&mut h);
     st.setting_purge_zone.hash(&mut h);
     st.setting_hold_end_turn.hash(&mut h);
+    st.setting_click_to_play.hash(&mut h);
+    st.has_card_grabbing.hash(&mut h);
     st.end_turn_disabled.hash(&mut h);
     if let Some([ex, ey]) = st.end_turn_xy {
         (ex.round() as i32).hash(&mut h);
@@ -674,6 +676,7 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
     let mut last_state: Option<LiveBattleState> = None;
     let mut last_printed_summary: String = String::new();
     let mut last_hud_visible = ap.hud_visible;
+    let mut last_wait_diag_at = Instant::now() - Duration::from_secs(10);
     let mut was_in_battle = false;
     let mut last_ram_poll = Instant::now() - Duration::from_secs(1);
     let mut force_ram_poll = true;
@@ -933,10 +936,24 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
                         if let (Some(game_rect), Some(ref st), Some(ref plan)) =
                             (rect, &last_state, &last_plan)
                         {
-                            if st.in_battle
-                                && execute_next_step(r, st, last_fp, plan, game_rect, &mut ap, db)
-                            {
-                                force_ram_poll = true;
+                            if st.in_battle {
+                                if execute_next_step(r, st, last_fp, plan, game_rect, &mut ap, db) {
+                                    force_ram_poll = true;
+                                } else if !st.is_ready_for_player_action()
+                                    && ap.last_action_at.elapsed() >= Duration::from_secs(2)
+                                    && last_wait_diag_at.elapsed() >= Duration::from_secs(3)
+                                {
+                                    last_wait_diag_at = Instant::now();
+                                    println!(
+                                        "[votv_solver] Autoplay waiting: gs_type={} resolving={} queue={} ui_disabled={} grabbing={} click_to_play={}",
+                                        st.game_state_type,
+                                        st.game_state_resolving,
+                                        st.game_state_queue_len,
+                                        st.ui_disabled,
+                                        st.has_card_grabbing,
+                                        st.setting_click_to_play
+                                    );
+                                }
                             }
                         }
                     }
@@ -1018,6 +1035,7 @@ fn run_live_loop(args: &CliArgs, db: &GameDb) -> Result<(), String> {
 }
 
 fn main() {
+    enable_dpi_awareness();
     let args = parse_args();
     let db = match GameDb::load_from_dir(&args.game_dir) {
         Ok(d) => d,

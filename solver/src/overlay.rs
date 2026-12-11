@@ -1897,7 +1897,7 @@ pub fn find_game_client_rect(pid: u32) -> Option<Rect> {
     }
 }
 
-fn enable_dpi_awareness() {
+pub fn enable_dpi_awareness() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
